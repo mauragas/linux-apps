@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
     computeRelative,
+    isAllNotesWindowTitle,
     rectFromRelative,
     rectsMatch,
     resolveMonitorIndex,
@@ -131,6 +132,26 @@ test('disconnected saved monitor falls back to the primary monitor', () => {
         workArea: {x: 9999, y: 9999, width: 800, height: 600},
     };
     assert.equal(resolveMonitorIndex(saved, MONITORS, PRIMARY), PRIMARY);
+});
+
+test('the all-notes window title is recognised exactly', () => {
+    assert.equal(isAllNotesWindowTitle('Sticky Notes'), true);
+});
+
+test('note titles are not mistaken for the all-notes window', () => {
+    // Empty notes are titled "Sticky Note" (singular) and note titles
+    // are derived from the first line of content, ellipsis included.
+    assert.equal(isAllNotesWindowTitle('Sticky Note'), false);
+    assert.equal(isAllNotesWindowTitle('For unfamiliar featu…'), false);
+    assert.equal(isAllNotesWindowTitle('Sticky Notes are great'), false);
+});
+
+test('missing or differently-cased titles are not the all-notes window', () => {
+    assert.equal(isAllNotesWindowTitle(null), false);
+    assert.equal(isAllNotesWindowTitle(undefined), false);
+    assert.equal(isAllNotesWindowTitle(''), false);
+    assert.equal(isAllNotesWindowTitle('sticky notes'), false);
+    assert.equal(isAllNotesWindowTitle('Sticky Notes '), false);
 });
 
 test('missing saved monitor metadata resolves to the primary monitor', () => {

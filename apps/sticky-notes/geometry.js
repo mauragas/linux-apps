@@ -42,6 +42,21 @@ export function rectsMatch(a, b, tolerance = 1) {
         && Math.abs(a.height - b.height) <= tolerance;
 }
 
+// Title of the all-notes (list) window: the AdwWindowTitle in notes.ui,
+// whose msgid is "Sticky Notes" in every locale. GTK also titles the
+// app's hidden client-leader window and every popover/menu toplevel
+// after the application name, which is the same msgid — so this one
+// title covers all three. None of them is a note: the all-notes window
+// deliberately keeps the compositor's default placement instead of a
+// restored position, and the transient windows must never claim the
+// title's saved position or overwrite it. (An empty note is titled
+// "Sticky Note", singular, and is a real note — not matched here.)
+export const ALL_NOTES_WINDOW_TITLE = 'Sticky Notes';
+
+export function isAllNotesWindowTitle(title) {
+    return title === ALL_NOTES_WINDOW_TITLE;
+}
+
 export function resolveMonitorIndex(savedMonitor, monitors, primaryIndex) {
     if (!savedMonitor || !monitors?.length)
         return primaryIndex;

@@ -86,7 +86,13 @@ extension tracks Sticky Notes windows, saves their rect + monitor after
 1.5 s of inactivity (also on close/disable/logout) to
 `~/.local/state/gnome-shell/sticky-notes/window-state.json`, and restores
 them (relative to the monitor's work area) when the app reopens a note.
-Deleting that file is safe: positions are simply re-learned.
+Deleting that file is safe: positions are simply re-learned. Only
+individual note windows are tracked this way: the **All Notes** list
+window ("Sticky Notes") is deliberately left at the compositor's
+default (centred) placement, and popovers/menus — which GTK titles
+after the app, like the all-notes window — are never moved or saved,
+so opening All Notes from a note's menu cannot displace the notes or
+drop the list window on top of one.
 
 Without the extension (`--app-only`) the app still works fully — notes,
 formatting, colours, dark theme, and which notes were open are restored;
@@ -96,7 +102,9 @@ only window positions fall back to the compositor's default placement.
 
 > Limitations: windows are matched by title, which the app derives from
 > the first 20 characters of the note. Two notes starting alike (or empty
-> notes, titled "Sticky Note") share one saved position. Window-state
+> notes, titled "Sticky Note") share one saved position; a note whose
+> first line is exactly "Sticky Notes" would be treated as the
+> all-notes window and left at the default placement. Window-state
 > titles are note-derived, so the state file may contain small note
 > snippets in plain text.
 

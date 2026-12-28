@@ -1,0 +1,11 @@
+# MX Master 3S: hidraw (HID++) + evdev access for the mouse-control daemon.
+# Bluetooth devices appear as HID bus devices named 0005:046D:B034.<n>;
+# match on the kernel name in the parent chain (no idVendor file exists
+# for HID bus devices). The ATTRS rules cover the same mouse over USB-C.
+SUBSYSTEM=="hidraw", KERNEL=="hidraw*", KERNELS=="0005:046D:B034.*", MODE="0660", GROUP="input"
+SUBSYSTEM=="input", KERNEL=="event*", KERNELS=="0005:046D:B034.*", MODE="0660", GROUP="input"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="b034", MODE="0660", GROUP="input"
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{idVendor}=="046d", ATTRS{idProduct}=="b034", MODE="0660", GROUP="input"
+
+# uinput access for the daemon's virtual input device.
+KERNEL=="uinput", MODE="0660", GROUP="input"

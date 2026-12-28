@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Original top-view drawing of an MX Master 3S-style mouse.
+     Drawn from scratch for mouse-control (MIT); not copied from any
+     other project's artwork. Canvas is 288x415 px; the clickable
+     zones in src/mouse_control.py (MouseMap.BUTTON_RECTS) are in this
+     same pixel space. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="288" height="415" viewBox="0 0 288 415" version="1.1">
+  <title>Logitech MX Master 3S (top view)</title>
+  <desc>Original redraw: shell, left/right click plates, scroll wheel,
+    SmartShift button, thumbwheel strip, side buttons and thumb rest.</desc>
+  <g id="Device">
+    <!-- shell -->
+    <path id="body" fill="#d9d9d6" stroke="#b0b0aa" stroke-width="1.5" stroke-linejoin="round"
+      d="M 124,13
+         C 150,11 182,17 208,28
+         C 236,40 256,68 261,110
+         C 264,140 268,200 270,262
+         C 270,315 252,355 218,382
+         C 196,399 168,406 140,400
+         C 104,392 66,362 40,324
+         C 26,304 16,284 15,262
+         C 13,240 20,215 30,195
+         C 38,178 55,160 88,138
+         C 84,102 88,56 101,31
+         C 107,19 114,14 124,13 Z"/>
+    <!-- click plates: fill only (tone step); their seams are stroked below -->
+    <path id="button0" fill="#d9d9d6"
+      d="M 152,14
+         C 140,11 126,12 116,16
+         C 106,20 101,28 99,40
+         C 90,70 87,105 88,138
+         C 108,150 130,158 150,164
+         Z"/>
+    <path id="button1" fill="#d9d9d6"
+      d="M 150,14
+         C 175,18 205,30 228,50
+         C 250,70 260,90 261,120
+         C 262,140 260,156 258,168
+         C 224,176 188,172 150,164
+         Z"/>
+    <!-- click-plate bottom seams -->
+    <path id="left-seam" fill="none" stroke="#b0b0aa" stroke-width="1.2"
+      d="M 88,138 C 108,150 130,158 150,164"/>
+    <path id="right-seam-bottom" fill="none" stroke="#b0b0aa" stroke-width="1.2"
+      d="M 258,168 C 224,176 188,172 150,164"/>
+    <!-- right-edge seam of the right plate -->
+    <path id="right-seam" fill="none" stroke="#b0b0aa" stroke-width="1.2"
+      d="M 244,66 C 252,90 256,118 255,150"/>
+    <!-- centre seam above the wheel housing -->
+    <path id="centre-seam" fill="none" stroke="#b0b0aa" stroke-width="1.2"
+      d="M 150,14 L 150,48"/>
+    <!-- scroll wheel housing + wheel (button2) -->
+    <g id="button2">
+      <rect x="142" y="48" width="52" height="88" rx="10" fill="none" stroke="#b0b0aa" stroke-width="1.2"/>
+      <rect x="154" y="62" width="28" height="60" rx="5" fill="#c9c9c5" stroke="#a8a8a2" stroke-width="1"/>
+      <rect x="155.5" y="63.5" width="4" height="57" fill="#f6f6f4"/>
+      <rect x="166" y="63.5" width="4" height="57" fill="#f6f6f4"/>
+      <rect x="176.5" y="63.5" width="4" height="57" fill="#f6f6f4"/>
+    </g>
+    <!-- SmartShift button below the wheel -->
+    <rect id="smartshift-button" x="156" y="142" width="26" height="36" rx="5"
+      fill="#dbdbd7" stroke="#b0b0aa" stroke-width="1.2"/>
+    <!-- thumbwheel strip on the thumb side (hwheel) -->
+    <g id="hwheel">
+      <rect x="84" y="158" width="18" height="104" rx="7" fill="#e2e2de" stroke="#b0b0aa" stroke-width="1.2"/>
+      <rect x="85" y="180" width="16" height="9" fill="#f8f8f6"/>
+      <rect x="85" y="210" width="16" height="9" fill="#f8f8f6"/>
+      <rect x="85" y="240" width="16" height="9" fill="#f8f8f6"/>
+    </g>
+    <!-- side buttons (button4 = forward, upper; button3 = back, lower) -->
+    <rect id="button4" x="64" y="162" width="12" height="38" rx="6"
+      fill="#d0d0cc" stroke="#a8a8a2" stroke-width="1.2"/>
+    <rect id="button3" x="64" y="206" width="12" height="36" rx="6"
+      fill="#d0d0cc" stroke="#a8a8a2" stroke-width="1.2"/>
+    <!-- white tab below the thumbwheel (button6) with its slot (led) -->
+    <g id="button6">
+      <rect x="86" y="262" width="16" height="34" rx="8" fill="#f0f0ee" stroke="#b0b0aa" stroke-width="1.2"/>
+      <rect id="led" x="92" y="272" width="4" height="16" rx="2" fill="#c2c2be"/>
+    </g>
+    <!-- gesture slot on the thumb rest (button5) -->
+    <rect id="button5" x="20" y="228" width="8" height="30" rx="4"
+      fill="#cfcfcb" stroke="#a8a8a2" stroke-width="1.2" transform="rotate(-6 24 243)"/>
+  </g>
+</svg>

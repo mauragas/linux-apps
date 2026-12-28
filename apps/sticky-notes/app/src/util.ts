@@ -67,7 +67,7 @@ settings.connect("changed", () => {
 });
 
 export class Note extends GObject.Object {
-  static $gtype: GObject.GType<Note>;
+  static readonly $gtype: GObject.GType<Note>;
 
   v: 1;
   uuid: string;

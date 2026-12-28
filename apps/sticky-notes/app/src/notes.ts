@@ -56,7 +56,8 @@ export class StickyNotes extends Adw.ApplicationWindow {
 
   bind_cb(_factory: Gtk.ListItemFactory, object: GObject.Object) {
     const list_item = object as Gtk.ListItem;
-    const card = list_item.get_child() as StickyNoteCard;
+    const card = list_item.get_child() as StickyNoteCard | null;
+    if (!card) return;
     const note = list_item.get_item() as Note;
 
     this.disconnect_card(card); // defensive: a card must never stack handlers
@@ -142,9 +143,9 @@ export class StickyNotes extends Adw.ApplicationWindow {
       sorter_model,
     ) as Gtk.SingleSelection<Note>;
 
-    // "items-changed" (a Gio.ListModel signal) is missing from @girs'
-    // SingleSelection SignalSignatures; cast just this signal name.
-    this.last_model.connect("items-changed" as any, () => {
+    // "items-changed" is a Gio.ListModel signal absent from @girs'
+    // SingleSelection SignalSignatures; use the untyped GObject helper.
+    GObject.signal_connect(this.last_model, "items-changed", () => {
       this.set_status();
     });
 

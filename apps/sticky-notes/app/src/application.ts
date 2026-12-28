@@ -280,26 +280,33 @@ export class Application extends Adw.Application {
         notes.get_item(reverse ? notes.n_items - 1 : 0)!.uuid,
       )
         ?.present();
-    } else if (presented instanceof Window) {
-      let current_id = -1;
-
-      for (let id = 0; id < notes.n_items; id++) {
-        if (notes.get_item(id)!.uuid === presented.note.uuid) {
-          current_id = id;
-          break;
-        }
-      }
-
-      const focus_id = current_id === -1
-        ? (reverse ? notes.n_items - 1 : notes.n_items)
-        : current_id + (reverse ? -1 : 1);
-
-      if (focus_id < 0 || focus_id >= notes.n_items) {
-        this.all_notes();
-      } else {
-        this.get_note_window(notes.get_item(focus_id)!.uuid)?.present();
-      }
+      return;
     }
+
+    if (!(presented instanceof Window)) return;
+
+    const current_id = this.index_of_note(notes, presented.note.uuid);
+    let target_id: number;
+    if (current_id === -1) {
+      // No cycling context: reverse goes to the last open note, forward
+      // falls through to the all-notes view below.
+      target_id = reverse ? notes.n_items - 1 : notes.n_items;
+    } else {
+      target_id = current_id + (reverse ? -1 : 1);
+    }
+
+    if (target_id < 0 || target_id >= notes.n_items) {
+      this.all_notes();
+    } else {
+      this.get_note_window(notes.get_item(target_id)!.uuid)?.present();
+    }
+  }
+
+  private index_of_note(notes: Gtk.FilterListModel<Note>, uuid: string) {
+    for (let id = 0; id < notes.n_items; id++) {
+      if (notes.get_item(id)!.uuid === uuid) return id;
+    }
+    return -1;
   }
 
   cycle_linear() {
@@ -393,11 +400,11 @@ export class Application extends Adw.Application {
     const note = Note.generate();
     this.track_note(note);
     this.notes_list.append(note);
-    // Persist immediately: a brand-new note has no file yet, and relying
-    // on the notify::open save (or the shutdown save) would lose it on a
-    // crash before either fires.
-    save_note(note);
     this.show_note(note.uuid);
+    // Persist immediately (after show_note, so open=true is stored): a
+    // brand-new note has no file yet, and relying on the notify::open
+    // save (or the shutdown save) would lose it on a crash before then.
+    save_note(note);
   }
 
   show_note(uuid: string) {

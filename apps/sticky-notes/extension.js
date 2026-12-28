@@ -141,7 +141,10 @@ export default class StickyNotesExtension extends Extension {
         for (const sid of signalIds) {
             try {
                 window.disconnect(sid);
-            } catch {}
+            } catch (e) {
+                // Window may already be destroyed; disconnect is best-effort.
+                this._log(`disconnect ignored: ${e}`);
+            }
         }
     }
 
@@ -153,7 +156,10 @@ export default class StickyNotesExtension extends Extension {
         for (const sid of sids) {
             try {
                 window.disconnect(sid);
-            } catch {}
+            } catch (e) {
+                // Window may already be destroyed; disconnect is best-effort.
+                this._log(`disconnect ignored: ${e}`);
+            }
         }
     }
 
@@ -322,7 +328,9 @@ export default class StickyNotesExtension extends Extension {
         this._later(RESTORE_DELAY_MS, () => {
             try {
                 this._restoreWindow(window);
-            } catch {}
+            } catch (e) {
+                this._log(`restore failed (will keep learned position): ${e}`);
+            }
         });
     }
 
@@ -333,7 +341,9 @@ export default class StickyNotesExtension extends Extension {
         this._later(delay, () => {
             try {
                 this._restoreWindow(window, true);
-            } catch {}
+            } catch (e) {
+                this._log(`verify-restore failed: ${e}`);
+            }
             if (this._trackedWindows.has(window))
                 this._scheduleVerifyRestore(window, attempt + 1);
         });
@@ -359,14 +369,8 @@ export default class StickyNotesExtension extends Extension {
         const target = this._computeTargetRect(saved);
 
         if (isRetry) {
-            if (typeof window.is_grabbed === 'function' && window.is_grabbed()) {
-                this._log('  window grabbed by user, skipping retry');
+            if (!this._retryNeedsReapply(window, target))
                 return;
-            }
-            const rect = window.get_frame_rect();
-            if (rectsMatch(rect, target))
-                return;
-            this._log(`  rect mismatch (current ${rect.x},${rect.y} ${rect.width}x${rect.height} ≠ target ${target.x},${target.y} ${target.width}x${target.height}), reapplying`);
         } else {
             this._log(`  restoring to x=${target.x} y=${target.y} w=${target.width} h=${target.height}`);
         }
@@ -380,6 +384,18 @@ export default class StickyNotesExtension extends Extension {
             this._restoredTitles.add(title);
             this._scheduleVerifyRestore(window, 0);
         }
+    }
+
+    _retryNeedsReapply(window, target) {
+        if (typeof window.is_grabbed === 'function' && window.is_grabbed()) {
+            this._log('  window grabbed by user, skipping retry');
+            return false;
+        }
+        const rect = window.get_frame_rect();
+        if (rectsMatch(rect, target))
+            return false;
+        this._log(`  rect mismatch (current ${rect.x},${rect.y} ${rect.width}x${rect.height} ≠ target ${target.x},${target.y} ${target.width}x${target.height}), reapplying`);
+        return true;
     }
 
     _computeTargetRect(saved) {
@@ -410,29 +426,38 @@ export default class StickyNotesExtension extends Extension {
 
         const rect = window.get_frame_rect();
         const entry = rectOf(rect);
-        const monitorIndex = window.get_monitor();
-
-        if (monitorIndex >= 0) {
-            const ws = global.workspace_manager.get_active_workspace();
-            const wa = ws ? ws.get_work_area_for_monitor(monitorIndex) : null;
-            if (wa && wa.width > 0 && wa.height > 0) {
-                const connector = this._getConnectorForMonitor(monitorIndex);
-                const info = connector ? this._monitorTopology?.get(connector) : null;
-                const geom = global.display.get_monitor_geometry(monitorIndex);
-                entry.monitor = {
-                    connector: connector || null,
-                    model: info ? info.model : null,
-                    isPrimary: info
-                        ? info.isPrimary
-                        : monitorIndex === global.display.get_primary_monitor(),
-                    geometry: geom ? rectOf(geom) : null,
-                    workArea: rectOf(wa),
-                };
-                entry.relative = computeRelative(rect, wa);
-            }
-        }
+        const extra = this._monitorEntryForWindow(window, rect);
+        if (extra)
+            Object.assign(entry, extra);
 
         this._savedState[title] = entry;
+    }
+
+    _monitorEntryForWindow(window, rect) {
+        const monitorIndex = window.get_monitor();
+        if (monitorIndex < 0)
+            return null;
+
+        const ws = global.workspace_manager.get_active_workspace();
+        const wa = ws ? ws.get_work_area_for_monitor(monitorIndex) : null;
+        if (!wa || wa.width <= 0 || wa.height <= 0)
+            return null;
+
+        const connector = this._getConnectorForMonitor(monitorIndex);
+        const info = connector ? this._monitorTopology?.get(connector) : null;
+        const geom = global.display.get_monitor_geometry(monitorIndex);
+        return {
+            monitor: {
+                connector: connector || null,
+                model: info ? info.model : null,
+                isPrimary: info
+                    ? info.isPrimary
+                    : monitorIndex === global.display.get_primary_monitor(),
+                geometry: geom ? rectOf(geom) : null,
+                workArea: rectOf(wa),
+            },
+            relative: computeRelative(rect, wa),
+        };
     }
 
     _saveAllPositions() {
@@ -459,7 +484,9 @@ export default class StickyNotesExtension extends Extension {
                 Object.entries(parsed).filter(([, v]) =>
                     v && typeof v === 'object'
                     && [v.x, v.y, v.width, v.height].every(Number.isFinite)));
-        } catch {}
+        } catch (e) {
+            this._log(`ignoring unreadable state file: ${e}`);
+        }
         return {};
     }
 

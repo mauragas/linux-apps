@@ -189,7 +189,10 @@ export function load_notes(): Note[] {
     save_notes(legacy);
     try {
       legacyFile.delete(null);
-    } catch {}
+    } catch {
+      // Per-note copies are already saved; a leftover legacy file is
+      // harmless (it is only read when no per-note save has happened).
+    }
     return legacy;
   }
 
@@ -213,6 +216,28 @@ export function load_notes(): Note[] {
   return notes;
 }
 
+/**
+ * Delete a note file that is no longer in the list — but only if it parses
+ * as a valid note (i.e. the user deleted it). Unparseable files are left
+ * alone so they can be inspected/recovered instead of being silently
+ * destroyed on shutdown.
+ */
+function delete_orphan_note_file(file: Gio.File) {
+  let orphan = false;
+  try {
+    orphan = isValidNote(load_json(file));
+  } catch {
+    return; // unreadable/corrupt: preserve for manual recovery
+  }
+  if (!orphan) return;
+
+  try {
+    file.delete(null);
+  } catch {
+    // Best effort only; deletion is retried on the next save.
+  }
+}
+
 export function save_notes(notes: Note[]) {
   ensure_dir(notesDir);
 
@@ -232,19 +257,7 @@ export function save_notes(notes: Note[]) {
       writes.push([note, file]);
       written.add(uuid);
     } else {
-      // Delete only files that parse as valid notes but are no longer in
-      // the list (i.e. the user deleted them). Unparseable files are left
-      // alone so they can be inspected/recovered instead of being
-      // silently destroyed on shutdown.
-      let orphan = false;
-      try {
-        orphan = isValidNote(load_json(file));
-      } catch {}
-      if (orphan) {
-        try {
-          file.delete(null);
-        } catch {}
-      }
+      delete_orphan_note_file(file);
     }
   }
 

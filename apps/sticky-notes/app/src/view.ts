@@ -7,12 +7,15 @@ import { find } from "linkifyjs";
 
 import { ITag, Note, Style } from "./util.js";
 
+// Live views registered for link-colour updates (see register_tags).
+const link_views = new Set<WeakRef<AbstractStickyNote>>();
+let link_handler_registered = false;
+
 interface AbstractStickyNoteSignals extends Gtk.TextView.SignalSignatures {
   "tag-toggle": (tag: string, active: boolean) => void;
   "selection-changed": () => void;
   "link-selected": (text: string) => void;
   "link-unselected": () => void;
-  "dispose": () => void;
 }
 
 class AbstractStickyNote extends Gtk.TextView {
@@ -149,15 +152,25 @@ class AbstractStickyNote extends Gtk.TextView {
 
     this.link_tag.underline = Pango.Underline.SINGLE;
 
-    if (this.style_manager.system_supports_color_schemes) {
-      // The style manager is a process-wide singleton; without this the
-      // handler (and this view) would leak for every view ever created.
-      const handler_id = this.style_manager.connect(
-        "notify::dark",
-        () => this.update_link_tag_color(),
-      );
-      this.connect("dispose", () => {
-        this.style_manager.disconnect(handler_id);
+    // Track this view without leaking it: a single process-wide handler
+    // (registered lazily, once) walks WeakRefs to live views and prunes
+    // dead ones, instead of the style-manager singleton holding a strong
+    // closure reference to every view ever created.
+    link_views.add(new WeakRef<AbstractStickyNote>(this));
+    if (
+      !link_handler_registered
+      && this.style_manager.system_supports_color_schemes
+    ) {
+      link_handler_registered = true;
+      this.style_manager.connect("notify::dark", () => {
+        for (const ref of link_views) {
+          const view = ref.deref();
+          if (!view) {
+            link_views.delete(ref);
+            continue;
+          }
+          view.update_link_tag_color();
+        }
       });
     }
 
@@ -288,7 +301,7 @@ export class ReadonlyStickyNote extends AbstractStickyNote {
     const MAX_LINES = 5;
     const MAX_CHARS = 240;
 
-    content = content.replace(/\s+$/, "");
+    content = content.trimEnd();
 
     let cut = content.split("\n").slice(0, MAX_LINES).join("\n");
 
@@ -435,7 +448,7 @@ export class WriteableStickyNote extends AbstractStickyNote {
     buffer: Gtk.TextBuffer,
     loc: Gtk.TextIter,
     text: string,
-    length: number,
+    _length: number,
   ) {
     if (text !== "\n") return;
 

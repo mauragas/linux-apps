@@ -5,46 +5,41 @@ import Gdk from "gi://Gdk?version=4.0";
 
 let provider: Gtk.CssProvider | null = null;
 
-interface ThemeSelectorSignals extends Gtk.Widget.SignalSignatures {
-  "dispose": () => void;
-}
+// Live instances, held weakly so the process-wide style-manager handlers
+// never keep a selector (or its popover) alive after it is gone.
+const selectors = new Set<WeakRef<ThemeSelector>>();
+let handlers_registered = false;
 
 export class ThemeSelector extends Gtk.Widget {
-  declare connect: GObject.SignalMethods<this, ThemeSelectorSignals>["connect"];
-  declare emit: GObject.SignalMethods<this, ThemeSelectorSignals>["emit"];
   declare _follow: Gtk.CheckButton;
 
   style_manager: Adw.StyleManager;
-  private handler_ids: number[] = [];
 
   constructor(params = {}) {
     super(params);
 
     this.style_manager = Adw.StyleManager.get_default();
+    this._sync_from_style_manager();
 
-    const track = (id: number) => this.handler_ids.push(id);
-    track(this.style_manager.connect(
-      "notify::system-supports-color-schemes",
-      () => this._follow.set_visible(
-        this.style_manager.get_system_supports_color_schemes(),
-      ),
-    ));
-    this._follow.set_visible(
-      this.style_manager.get_system_supports_color_schemes(),
-    );
-
-    track(this.style_manager.connect("notify::dark", () => {
-      if (this.style_manager.get_dark()) this.add_css_class("dark");
-      else this.remove_css_class("dark");
-    }));
-    if (this.style_manager.get_dark()) this.add_css_class("dark");
-
-    // The style manager is a process-wide singleton: disconnect on dispose
-    // or every recreated popover would leak a handler (and this widget).
-    this.connect("dispose", () => {
-      for (const id of this.handler_ids) this.style_manager.disconnect(id);
-      this.handler_ids.length = 0;
-    });
+    selectors.add(new WeakRef<ThemeSelector>(this));
+    if (!handlers_registered) {
+      handlers_registered = true;
+      const sync_all = () => {
+        for (const ref of selectors) {
+          const selector = ref.deref();
+          if (!selector) {
+            selectors.delete(ref);
+            continue;
+          }
+          selector._sync_from_style_manager();
+        }
+      };
+      this.style_manager.connect(
+        "notify::system-supports-color-schemes",
+        sync_all,
+      );
+      this.style_manager.connect("notify::dark", sync_all);
+    }
 
     if (!provider) {
       provider = new Gtk.CssProvider();
@@ -57,6 +52,14 @@ export class ThemeSelector extends Gtk.Widget {
         Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
       );
     }
+  }
+
+  private _sync_from_style_manager() {
+    this._follow.set_visible(
+      this.style_manager.get_system_supports_color_schemes(),
+    );
+    if (this.style_manager.get_dark()) this.add_css_class("dark");
+    else this.remove_css_class("dark");
   }
 }
 

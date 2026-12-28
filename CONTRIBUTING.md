@@ -21,7 +21,9 @@ Per-app build prerequisites are documented in each app's `README.md`
 
 ## Linux integration checklist
 
-Every shipped app should include, under its `packaging/` directory:
+Every shipped app should include, under its `packaging/` directory
+(extension-only entries with no standalone app — e.g. a Nautilus extension —
+skip the `.desktop` file and icon items):
 
 - [ ] A valid `.desktop` file — check with `desktop-file-validate`.
 - [ ] An icon (SVG preferred, or 256×256 / 512×512 PNG).

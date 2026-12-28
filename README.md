@@ -1,10 +1,12 @@
 # linux-apps
 
-A collection of small, open-source desktop applications for Linux.
+A collection of small, open-source desktop applications and extensions for Linux.
 
 Each app lives in its own directory under [`apps/`](#repository-structure), is
 independently buildable, and ships with its own README, `.desktop` file, and
-icon. This repository is the home for them — not a single monolithic program.
+icon. Extension-only entries (no standalone app) are the exception: they ship
+install instructions instead of a `.desktop` file and icon. This repository is
+the home for them — not a single monolithic program.
 
 ## Repository structure
 
@@ -25,6 +27,7 @@ linux-apps/
 | App | Description | Source |
 |-----|-------------|--------|
 | Sticky Notes | Pin notes to your desktop — standalone GTK app (`apps/sticky-notes/app/`), plus an optional GNOME Shell extension (`apps/sticky-notes/`) that restores note window positions across restarts on Wayland | [`apps/sticky-notes`](apps/sticky-notes/) |
+| Nautilus Open in VS Code | “Open in VS Code” right-click menu entries in GNOME Files — Nautilus Python extension-only entry (no standalone app) | [`apps/nautilus-open-vscode`](apps/nautilus-open-vscode/) |
 
 ## Adding a new app
 

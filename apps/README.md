@@ -11,7 +11,7 @@ buildable — it should not depend on code in another app's directory.
 
 ## Layout of an app
 
-```
+```txt
 apps/<app-name>/
 ├── README.md       # What it is, dependencies, build/run/install steps
 ├── LICENSE         # Only if it differs from the repo-root MIT license
@@ -28,9 +28,11 @@ artifacts specific to that app.
 
 ## Starting a new app
 
+Create the directory layout above, then write
+`apps/<app-name>/README.md` and add your code under `src/`:
+
 ```sh
-cp -r apps/_template apps/<app-name>
-# then edit apps/<app-name>/README.md and add your code under src/
+mkdir -p apps/<app-name>/src apps/<app-name>/packaging
 ```
 
 Remember to add the app to the table in the top-level [`../README.md`](../README.md).

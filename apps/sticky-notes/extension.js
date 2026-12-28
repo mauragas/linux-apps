@@ -1,0 +1,534 @@
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import Meta from 'gi://Meta';
+
+import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
+
+import {
+    computeRelative,
+    isDefaultPlacementWindowTitle,
+    rectFromRelative,
+    rectsMatch,
+    resolveMonitorIndex,
+} from './geometry.js';
+
+const STICKY_WM_CLASSES = new Set([
+    'io.github.mauragas.sticky-notes',
+    'sticky notes',
+]);
+const RESTORE_DELAY_MS = 800;
+const RESTORE_VERIFY_DELAYS_MS = [2500, 3500, 4000];
+const RESTORE_GRACE_MS = 12000;
+const SAVE_DEBOUNCE_MS = 1500;
+const STATE_FILENAME = 'window-state.json';
+const DEBUG_LOGS = GLib.getenv('STICKY_NOTES_DEBUG') === '1'
+    || GLib.getenv('STICKY_NOTES_ARRANGER_DEBUG') === '1';
+
+const DISPLAY_CONFIG_IFACE = 'org.gnome.Mutter.DisplayConfig';
+const DISPLAY_CONFIG_PATH = '/org/gnome/Mutter/DisplayConfig';
+const GET_STATE_REPLY_TYPE = new GLib.VariantType(
+    '(ua((ssss)a(siiddada{sv})a{sv})a(iiduba(ssss)a{sv})a{sv})');
+
+const rectOf = r => ({x: r.x, y: r.y, width: r.width, height: r.height});
+
+export default class StickyNotesExtension extends Extension {
+    _log(msg) {
+        if (DEBUG_LOGS)
+            console.log(`[sticky-notes] ${msg}`);
+    }
+
+    _warn(msg) {
+        console.warn(`[sticky-notes] ${msg}`);
+    }
+
+    enable() {
+        const stateDirPath = GLib.build_filenamev([
+            GLib.get_user_state_dir(), 'gnome-shell', this.uuid]);
+        const stateDir = Gio.File.new_for_path(stateDirPath);
+        try {
+            stateDir.make_directory_with_parents(null);
+        } catch (e) {
+            if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.EXISTS))
+                throw e;
+        }
+        this._stateFile = Gio.File.new_for_path(
+            GLib.build_filenamev([stateDirPath, STATE_FILENAME]));
+        this._savedState = this._loadState();
+        this._restoredTitles = new Set();
+        this._trackedWindows = new Map();
+        this._wmClassWatchers = new Map();
+        this._timers = new Set();
+        this._saveDebounceId = 0;
+        this._monitorTopology = new Map();
+        this._topologyGeneration = (this._topologyGeneration ?? 0) + 1;
+        this._restoreGraceUntil = new Map();
+
+        this._log(`enabled — loaded ${Object.keys(this._savedState).length} saved positions`);
+
+        this._refreshMonitorTopologyAsync();
+        this._monitorsChangedId = Gio.DBus.session.signal_subscribe(
+            DISPLAY_CONFIG_IFACE, DISPLAY_CONFIG_IFACE,
+            'MonitorsChanged', DISPLAY_CONFIG_PATH, null,
+            Gio.DBusSignalFlags.NONE, () => this._refreshMonitorTopologyAsync());
+
+        this._windowCreatedId = global.display.connect('window-created',
+            (_display, window) => this._tryTrackWindow(window));
+
+        for (const w of this._getStickyWindows())
+            this._onStickyWindowCreated(w);
+    }
+
+    disable() {
+        // Invalidate any in-flight topology refresh so it cannot write
+        // into a subsequent enable()'s state.
+        this._topologyGeneration = (this._topologyGeneration ?? 0) + 1;
+        if (this._windowCreatedId) {
+            global.display.disconnect(this._windowCreatedId);
+            this._windowCreatedId = 0;
+        }
+        if (this._saveDebounceId) {
+            GLib.source_remove(this._saveDebounceId);
+            this._saveDebounceId = 0;
+        }
+        for (const id of this._timers ?? [])
+            GLib.source_remove(id);
+        this._timers?.clear();
+
+        for (const window of [...(this._wmClassWatchers?.keys() ?? [])])
+            this._removeWmClassWatcher(window);
+        for (const [window, signalIds] of this._trackedWindows ?? [])
+            this._disconnectWindow(window, signalIds);
+        this._trackedWindows?.clear();
+
+        if (this._monitorsChangedId !== undefined) {
+            Gio.DBus.session.signal_unsubscribe(this._monitorsChangedId);
+            this._monitorsChangedId = undefined;
+        }
+
+        this._saveAllPositions();
+
+        this._monitorTopology = null;
+        this._savedState = null;
+        this._restoredTitles = null;
+        this._restoreGraceUntil = null;
+        this._timers = null;
+    }
+
+    _later(ms, callback) {
+        let id;
+        id = GLib.timeout_add(GLib.PRIORITY_DEFAULT, ms, () => {
+            this._timers?.delete(id);
+            callback();
+            return GLib.SOURCE_REMOVE;
+        });
+        this._timers?.add(id);
+        return id;
+    }
+
+    _isStickyNote(window) {
+        const wmClass = (window.get_wm_class() || '').toLowerCase();
+        return STICKY_WM_CLASSES.has(wmClass);
+    }
+
+    _getStickyWindows() {
+        return global.get_window_actors()
+            .map(a => a.meta_window)
+            .filter(w => w && this._isStickyNote(w)
+                && !w.minimized
+                && w.get_window_type() === Meta.WindowType.NORMAL);
+    }
+
+    _disconnectWindow(window, signalIds) {
+        for (const sid of signalIds) {
+            try {
+                window.disconnect(sid);
+            } catch (e) {
+                // Window may already be destroyed; disconnect is best-effort.
+                this._log(`disconnect ignored: ${e}`);
+            }
+        }
+    }
+
+    _removeWmClassWatcher(window) {
+        const sids = this._wmClassWatchers.get(window);
+        if (!sids)
+            return;
+        this._wmClassWatchers.delete(window);
+        for (const sid of sids) {
+            try {
+                window.disconnect(sid);
+            } catch (e) {
+                // Window may already be destroyed; disconnect is best-effort.
+                this._log(`disconnect ignored: ${e}`);
+            }
+        }
+    }
+
+    async _refreshMonitorTopologyAsync() {
+        const generation = this._topologyGeneration;
+        try {
+            const result = await Gio.DBus.session.call(
+                DISPLAY_CONFIG_IFACE, DISPLAY_CONFIG_PATH, DISPLAY_CONFIG_IFACE,
+                'GetCurrentState', null, GET_STATE_REPLY_TYPE,
+                Gio.DBusCallFlags.NONE, 5000, null);
+
+            const monitorsVariant = result.get_child_value(1);
+            const logicalsVariant = result.get_child_value(2);
+
+            const connLogical = new Map();
+            for (let i = 0; i < logicalsVariant.n_children(); i++) {
+                const lm = logicalsVariant.get_child_value(i);
+                const info = {
+                    x: lm.get_child_value(0).get_int32(),
+                    y: lm.get_child_value(1).get_int32(),
+                    isPrimary: lm.get_child_value(4).get_boolean(),
+                };
+                const assigned = lm.get_child_value(5);
+                for (let j = 0; j < assigned.n_children(); j++) {
+                    const conn = assigned.get_child_value(j)
+                        .get_child_value(0).get_string()[0];
+                    connLogical.set(conn, info);
+                }
+            }
+
+            const topology = new Map();
+            for (let i = 0; i < monitorsVariant.n_children(); i++) {
+                const ident = monitorsVariant.get_child_value(i).get_child_value(0);
+                const connector = ident.get_child_value(0).get_string()[0];
+                const logInfo = connLogical.get(connector);
+                if (!logInfo)
+                    continue;
+                topology.set(connector, {
+                    connector,
+                    model: ident.get_child_value(2).get_string()[0],
+                    isPrimary: logInfo.isPrimary,
+                    x: logInfo.x,
+                    y: logInfo.y,
+                });
+            }
+
+            if (generation !== this._topologyGeneration
+                || this._monitorTopology === null)
+                return;
+            this._monitorTopology = topology;
+            this._log(`monitor topology loaded: ${topology.size} monitors`);
+        } catch (e) {
+            this._warn(`Failed to refresh monitor topology: ${e}`);
+        }
+    }
+
+    _getConnectorForMonitor(monitorIndex) {
+        const geom = global.display.get_monitor_geometry(monitorIndex);
+        if (!geom || !this._monitorTopology)
+            return null;
+        for (const [connector, info] of this._monitorTopology) {
+            if (info.x === geom.x && info.y === geom.y)
+                return connector;
+        }
+        return null;
+    }
+
+    _buildMonitorsList() {
+        const primaryIndex = global.display.get_primary_monitor();
+        const ws = global.workspace_manager.get_active_workspace();
+        const monitors = [];
+
+        for (let i = 0; i < global.display.get_n_monitors(); i++) {
+            const geom = global.display.get_monitor_geometry(i);
+            if (!geom)
+                continue;
+            const wa = ws ? ws.get_work_area_for_monitor(i) : null;
+            const connector = this._getConnectorForMonitor(i);
+            const info = connector ? this._monitorTopology?.get(connector) : null;
+            monitors.push({
+                index: i,
+                connector: connector || null,
+                model: info ? info.model : null,
+                isPrimary: i === primaryIndex,
+                geometry: rectOf(geom),
+                workArea: wa ? rectOf(wa) : null,
+            });
+        }
+
+        return monitors;
+    }
+
+    _tryTrackWindow(window) {
+        if (this._isStickyNote(window)) {
+            this._log(`window-created (immediate): "${window.get_title()}" wm="${window.get_wm_class()}"`);
+            this._onStickyWindowCreated(window);
+            return;
+        }
+
+        if (this._wmClassWatchers.has(window))
+            return;
+        const sid = window.connect('notify::wm-class', () => {
+            if (this._isStickyNote(window)) {
+                this._log(`notify::wm-class matched: "${window.get_title()}" wm="${window.get_wm_class()}"`);
+                this._onStickyWindowCreated(window);
+            }
+            this._removeWmClassWatcher(window);
+        });
+        // Clean up the watcher if the window closes while still watched;
+        // otherwise the map would hold the MetaWindow indefinitely.
+        const unmanagingSid = window.connect('unmanaging', () => {
+            this._removeWmClassWatcher(window);
+        });
+        this._wmClassWatchers.set(window, [sid, unmanagingSid]);
+    }
+
+    _beginRestoreGrace(window) {
+        this._restoreGraceUntil.set(
+            window, GLib.get_monotonic_time() / 1000 + RESTORE_GRACE_MS);
+    }
+
+    _isInRestoreGrace(window) {
+        const until = this._restoreGraceUntil?.get(window) ?? 0;
+        return GLib.get_monotonic_time() / 1000 < until;
+    }
+
+    _onStickyWindowCreated(window) {
+        if (this._trackedWindows.has(window))
+            return;
+        // Only real note windows are tracked. GTK popovers/menus and
+        // other auxiliary windows share the app's wm-class and its
+        // "Sticky Notes" title, so tracking them would move them to
+        // (and save them under) the all-notes window's saved entry.
+        if (window.get_window_type() !== Meta.WindowType.NORMAL)
+            return;
+        this._removeWmClassWatcher(window);
+
+        this._log(`tracking window: "${window.get_title() || '(no title yet)'}"`);
+        this._beginRestoreGrace(window);
+        this._scheduleRestore(window);
+
+        const signals = [
+            window.connect('position-changed', () => this._queueSave()),
+            window.connect('size-changed', () => this._queueSave()),
+            window.connect('unmanaging', () => {
+                const closingTitle = window.get_title();
+                this._log(`unmanaging: "${closingTitle}"`);
+                this._saveWindowPosition(window);
+                this._writeState(this._savedState);
+                if (closingTitle)
+                    this._restoredTitles.delete(closingTitle);
+                this._disconnectWindow(window, signals);
+                this._trackedWindows.delete(window);
+                this._restoreGraceUntil.delete(window);
+            }),
+        ];
+        this._trackedWindows.set(window, signals);
+    }
+
+    _queueSave() {
+        if (this._saveDebounceId)
+            GLib.source_remove(this._saveDebounceId);
+        this._saveDebounceId = GLib.timeout_add(
+            GLib.PRIORITY_DEFAULT, SAVE_DEBOUNCE_MS, () => {
+                this._saveAllPositions();
+                this._saveDebounceId = 0;
+                return GLib.SOURCE_REMOVE;
+            });
+    }
+
+    _scheduleRestore(window) {
+        this._later(RESTORE_DELAY_MS, () => {
+            try {
+                this._restoreWindow(window);
+            } catch (e) {
+                this._log(`restore failed (will keep learned position): ${e}`);
+            }
+        });
+    }
+
+    _scheduleVerifyRestore(window, attempt) {
+        const delay = RESTORE_VERIFY_DELAYS_MS[attempt];
+        if (delay === undefined)
+            return;
+        this._later(delay, () => {
+            try {
+                this._restoreWindow(window, true);
+            } catch (e) {
+                this._log(`verify-restore failed: ${e}`);
+            }
+            if (this._trackedWindows.has(window))
+                this._scheduleVerifyRestore(window, attempt + 1);
+        });
+    }
+
+    _restoreWindow(window, isRetry = false) {
+        const title = window.get_title();
+        this._log(`restoreWindow(retry=${isRetry}): title="${title || '(null)'}"`);
+        if (!title) {
+            if (!isRetry && this._isInRestoreGrace(window))
+                this._scheduleRestore(window);
+            return;
+        }
+        // All-notes and empty-note windows keep the compositor's
+        // default placement instead of a restored position (see
+        // isDefaultPlacementWindowTitle). This also stops the hidden
+        // client-leader window (same title as the all-notes window)
+        // from claiming that title's restore slot ahead of the real
+        // window, which left it stranded at the default spot.
+        if (isDefaultPlacementWindowTitle(title)) {
+            this._log('  default-placement window: keeping default placement, not restoring');
+            return;
+        }
+        if (!isRetry && this._restoredTitles.has(title))
+            return;
+
+        const saved = this._savedState[title];
+        if (!saved) {
+            this._log(`  no saved state for "${title}"`);
+            return;
+        }
+
+        const target = this._computeTargetRect(saved);
+
+        if (isRetry) {
+            if (!this._retryNeedsReapply(window, target))
+                return;
+        } else {
+            this._log(`  restoring to x=${target.x} y=${target.y} w=${target.width} h=${target.height}`);
+        }
+
+        if (window.get_maximized())
+            window.unmaximize(Meta.MaximizeFlags.BOTH);
+        window.move_resize_frame(
+            false, target.x, target.y, target.width, target.height);
+
+        if (!isRetry) {
+            this._restoredTitles.add(title);
+            this._scheduleVerifyRestore(window, 0);
+        }
+    }
+
+    _retryNeedsReapply(window, target) {
+        if (typeof window.is_grabbed === 'function' && window.is_grabbed()) {
+            this._log('  window grabbed by user, skipping retry');
+            return false;
+        }
+        const rect = window.get_frame_rect();
+        if (rectsMatch(rect, target))
+            return false;
+        this._log(`  rect mismatch (current ${rect.x},${rect.y} ${rect.width}x${rect.height} ≠ target ${target.x},${target.y} ${target.width}x${target.height}), reapplying`);
+        return true;
+    }
+
+    _computeTargetRect(saved) {
+        const raw = rectOf(saved);
+        if (!saved.monitor || !saved.relative)
+            return raw;
+
+        const targetIdx = resolveMonitorIndex(
+            saved.monitor, this._buildMonitorsList(),
+            global.display.get_primary_monitor());
+        const ws = global.workspace_manager.get_active_workspace();
+        const wa = ws ? ws.get_work_area_for_monitor(targetIdx) : null;
+        if (!wa || wa.width <= 0 || wa.height <= 0)
+            return raw;
+
+        this._log(`  monitor ${targetIdx} workArea=(${wa.x},${wa.y} ${wa.width}x${wa.height})`);
+        return rectFromRelative(saved.relative, wa) ?? raw;
+    }
+
+    _saveWindowPosition(window) {
+        const title = window.get_title();
+        if (!title)
+            return;
+        // Never persist a position for default-placement windows
+        // (all-notes, empty notes, and the same-titled
+        // client-leader/popover windows): nothing restores them,
+        // and a transient window closing after its restore grace
+        // would otherwise overwrite the shared title's entry with
+        // its own rect — dropping the all-notes window onto a note,
+        // or making the next new empty note jump to this one's spot.
+        if (isDefaultPlacementWindowTitle(title))
+            return;
+        if (this._isInRestoreGrace(window)) {
+            this._log(`save suppressed during restore grace: "${title}"`);
+            return;
+        }
+
+        const rect = window.get_frame_rect();
+        const entry = rectOf(rect);
+        const extra = this._monitorEntryForWindow(window, rect);
+        if (extra)
+            Object.assign(entry, extra);
+
+        this._savedState[title] = entry;
+    }
+
+    _monitorEntryForWindow(window, rect) {
+        const monitorIndex = window.get_monitor();
+        if (monitorIndex < 0)
+            return null;
+
+        const ws = global.workspace_manager.get_active_workspace();
+        const wa = ws ? ws.get_work_area_for_monitor(monitorIndex) : null;
+        if (!wa || wa.width <= 0 || wa.height <= 0)
+            return null;
+
+        const connector = this._getConnectorForMonitor(monitorIndex);
+        const info = connector ? this._monitorTopology?.get(connector) : null;
+        const geom = global.display.get_monitor_geometry(monitorIndex);
+        return {
+            monitor: {
+                connector: connector || null,
+                model: info ? info.model : null,
+                isPrimary: info
+                    ? info.isPrimary
+                    : monitorIndex === global.display.get_primary_monitor(),
+                geometry: geom ? rectOf(geom) : null,
+                workArea: rectOf(wa),
+            },
+            relative: computeRelative(rect, wa),
+        };
+    }
+
+    _saveAllPositions() {
+        if (!this._savedState)
+            return;
+        const windows = this._getStickyWindows();
+        this._log(`saveAllPositions: ${windows.length} windows`);
+        for (const w of windows)
+            this._saveWindowPosition(w);
+        this._writeState(this._savedState);
+    }
+
+    _loadState() {
+        try {
+            const [ok, contents] = this._stateFile.load_contents(null);
+            if (!ok)
+                return {};
+            const parsed = JSON.parse(new TextDecoder('utf-8').decode(contents));
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+                return {};
+            // Keep only well-formed rects: a corrupt/tampered entry must
+            // not propagate NaN/undefined geometry into move_resize_frame.
+            // Default-placement windows' entries (all-notes, empty
+            // notes) are dropped too: they are never restored or
+            // re-saved (see _restoreWindow), so keeping them would
+            // only leave stale rects behind in the state file.
+            return Object.fromEntries(
+                Object.entries(parsed).filter(([title, v]) =>
+                    !isDefaultPlacementWindowTitle(title)
+                    && v && typeof v === 'object'
+                    && [v.x, v.y, v.width, v.height].every(Number.isFinite)));
+        } catch (e) {
+            this._log(`ignoring unreadable state file: ${e}`);
+        }
+        return {};
+    }
+
+    _writeState(state) {
+        try {
+            this._stateFile.replace_contents(
+                new TextEncoder().encode(JSON.stringify(state, null, 2)),
+                null, false,
+                Gio.FileCreateFlags.REPLACE_DESTINATION, null);
+        } catch (e) {
+            console.error(`[sticky-notes] Failed to save state: ${e}`);
+        }
+    }
+}

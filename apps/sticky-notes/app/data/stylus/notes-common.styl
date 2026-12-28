@@ -1,0 +1,54 @@
+// Shared by notes.styl (light) and notes-dark.styl (dark); the entry
+// points differ only in which colour tokens they pass to card-paint().
+
+.notes-window {
+  .notes-box {
+    border-spacing: 6px;
+
+    row {
+      border-radius: 12px;
+    }
+  }
+
+  .notes {
+    padding: 0 6px 6px 6px;
+  }
+
+  .note-view {
+    padding: 12px;
+  }
+
+  .search-bar {
+    padding: 0 3px 12px;
+  }
+
+  listview > row {
+    background-color: inherit;
+  }
+
+  .card-text-view {
+    background-color: transparent;
+    color: inherit;
+  }
+}
+
+card-paint(bg, fg, ink) {
+  background-color: bg;
+  color: fg;
+
+  &:backdrop {
+    background-color: bg;
+    color: fg;
+
+    .card-text-view > text {
+      background-color: transparent;
+    }
+  }
+
+  selection:focus-within {
+    background-color: gtkalpha(
+      ink,
+      0.3
+    );
+  }
+}

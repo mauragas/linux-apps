@@ -1,0 +1,8 @@
+{
+    "uuid": "sticky-notes",
+    "name": "Sticky Notes",
+    "description": "Sticky Notes: full app (GTK app in app/ plus this Shell extension) with built-in window-position restore across restarts (Wayland and Xorg).",
+    "version": 1,
+    "shell-version": ["46", "47", "48"],
+    "url": "https://github.com/mauragas/linux-apps/tree/main/apps/sticky-notes"
+}

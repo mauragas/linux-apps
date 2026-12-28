@@ -1,0 +1,19 @@
+[Desktop Entry]
+Comment=Pin notes to your desktop
+Name=Sticky Notes
+Exec=@app-id@
+Icon=@app-id@
+Terminal=false
+Type=Application
+Categories=GNOME;GTK;Utility;
+StartupNotify=true
+Keywords=Sticky;Notes;Write;PostIt;
+Actions=new-note;all-notes;
+
+[Desktop Action new-note]
+Name=New Note
+Exec=@app-id@ -n
+
+[Desktop Action all-notes]
+Name=All Notes
+Exec=@app-id@ -a

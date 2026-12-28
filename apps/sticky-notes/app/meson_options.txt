@@ -1,0 +1,5 @@
+option(
+    'yarnrc',
+    type: 'string',
+    value: '',
+)

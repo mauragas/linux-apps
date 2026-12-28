@@ -8,10 +8,9 @@ icon. This repository is the home for them — not a single monolithic program.
 
 ## Repository structure
 
-```
+```txt
 linux-apps/
 ├── apps/                  # One directory per application
-│   ├── _template/         # Copy-paste skeleton for a new app
 │   └── <app-name>/        # e.g. apps/my-app/
 │       ├── README.md
 │       ├── src/
@@ -25,17 +24,17 @@ linux-apps/
 
 | App | Description | Source |
 |-----|-------------|--------|
-| —   | *No apps yet. The first one will be added under `apps/`.* | |
+| Sticky Notes | Pin notes to your desktop — standalone GTK app (`apps/sticky-notes/app/`), plus an optional GNOME Shell extension (`apps/sticky-notes/`) that restores note window positions across restarts on Wayland | [`apps/sticky-notes`](apps/sticky-notes/) |
 
 ## Adding a new app
 
-1. Copy the template:
+1. Create the app directory, using a short `kebab-case` name (e.g.
+   `apps/system-monitor`) and the layout in
+   [`apps/README.md`](apps/README.md):
 
    ```sh
-   cp -r apps/_template apps/<app-name>
+   mkdir -p apps/<app-name>/src apps/<app-name>/packaging
    ```
-
-   Use a short `kebab-case` name (e.g. `apps/system-monitor`).
 
 2. Fill in `apps/<app-name>/README.md`: what it does, dependencies, and exact
    build / run / install instructions. A new app without working build

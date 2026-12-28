@@ -1,0 +1,9 @@
+@import 'util.styl';
+@import 'colors.styl';
+@import 'notes-common.styl';
+
+for name, info in colors {
+  .note-card.style-{name} {
+    card-paint(info.bg_dark, info.fg_dark, info.ink);
+  }
+}

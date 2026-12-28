@@ -1,0 +1,154 @@
+# Sticky Notes
+
+Pin notes to your desktop on GNOME. This directory ships **both pieces
+together**:
+
+- the GTK app in `app/` (`io.github.mauragas.sticky-notes`, MIT — see the
+  repo-root [`LICENSE`](../../LICENSE)), a complete standalone application, and
+- the GNOME Shell extension at this directory's root (`extension.js`),
+  which adds window-position restore across restarts — something a
+  Wayland app cannot do by itself (see "Why an extension?" below).
+
+**One install command installs both:**
+
+```bash
+./install.sh          # app + extension
+```
+
+## Install (app + extension)
+
+Build dependencies, Debian/Ubuntu/Zorin:
+
+```bash
+sudo apt install meson ninja-build gettext libgjs-dev \
+                 desktop-file-utils appstream nodejs npm
+sudo npm install -g yarn@1.22.22   # Yarn Classic; there is no apt "yarn"
+```
+
+Runtime (already present on a GNOME desktop): `gjs`, GTK 4, libadwaita.
+
+```bash
+cd apps/sticky-notes
+./install.sh
+```
+
+`install.sh`:
+
+1. builds the app with Meson and installs it to `~/.local`
+   (use `--prefix=DIR` for another prefix; make sure `$DIR/bin` is in
+   your `PATH`),
+2. installs the extension files (`extension.js`, `metadata.json`,
+   `geometry.js`) into `~/.local/share/gnome-shell/extensions/sticky-notes`
+   (also disabling/removing any legacy
+   `sticky-notes-arranger@mauragas.github.io` and migrating its saved
+   state), and enables it,
+3. on Wayland, log out/in (or restart GNOME Shell) afterwards so the
+   shell discovers the extension.
+
+Verify:
+
+```bash
+~/.local/bin/io.github.mauragas.sticky-notes -v
+gnome-extensions show sticky-notes
+```
+
+Options:
+
+| Flag | Effect |
+|---|---|
+| *(none)* | Install **both** app and extension (default) |
+| `--app-only` | Install only the app (no extension) |
+| `--extension-only` | Install only the extension (no app build) |
+| `--link` | Extension: symlink this directory instead of copying (development) |
+| `--prefix=DIR` | App install prefix (default `~/.local`) |
+
+### Manual app-only build (packagers/developers)
+
+Building `app/` directly installs only the app — the extension above is
+not included:
+
+```bash
+cd apps/sticky-notes/app
+meson setup _build --prefix="$HOME/.local"   # or /usr/local for system-wide
+meson compile -C _build
+meson install -C _build        # sudo … for a system prefix
+```
+
+Packagers can stage with `DESTDIR=... meson install -C _build`.
+
+## Why an extension?
+
+GTK 4/Wayland clients have no API to read or set their top-level window's
+absolute position — the compositor owns global coordinates. So the app
+alone cannot restore positions on Wayland; only code running inside
+GNOME Shell (Mutter, via `Meta.Window.move_resize_frame`) can. The
+extension tracks Sticky Notes windows, saves their rect + monitor after
+1.5 s of inactivity (also on close/disable/logout) to
+`~/.local/state/gnome-shell/sticky-notes/window-state.json`, and restores
+them (relative to the monitor's work area) when the app reopens a note.
+Deleting that file is safe: positions are simply re-learned.
+
+Without the extension (`--app-only`) the app still works fully — notes,
+formatting, colours, dark theme, and which notes were open are restored;
+only window positions fall back to the compositor's default placement.
+
+**Compatibility:** GNOME Shell 46–48, Wayland and Xorg.
+
+> Limitations: windows are matched by title, which the app derives from
+> the first 20 characters of the note. Two notes starting alike (or empty
+> notes, titled "Sticky Note") share one saved position. Window-state
+> titles are note-derived, so the state file may contain small note
+> snippets in plain text.
+
+Distributable extension zip (note `--extra-source`: `gnome-extensions
+pack` omits `geometry.js` by default, which would break the extension):
+
+```bash
+gnome-extensions pack --extra-source=geometry.js \
+    --out-dir=/tmp/sticky-notes-pack .
+# install with: gnome-extensions install /tmp/sticky-notes-pack/sticky-notes.shell-extension.zip
+```
+
+## Use
+
+Launch **Sticky Notes** from the applications menu. `-n` opens a new note,
+`-a` the all-notes view, `-i` only opens notes that were left open (handy
+for autostart). Position saving (with the extension) is automatic —
+arrange your notes and stop moving them.
+
+`STICKY_NOTES_DEBUG=1` in the GNOME Shell environment enables verbose
+extension logs.
+
+## Privacy
+
+Everything stays on your machine: notes are stored only in
+`~/.local/share/io.github.mauragas.sticky-notes/notes/`, and the
+extension's window-state file (see "Why an extension?" above) only in
+`~/.local/state/gnome-shell/sticky-notes/`. There is no network access,
+account, sync, or telemetry in either the app or the extension. Deleting
+either directory is safe; the app simply restarts with no notes /
+default window positions.
+
+## Uninstall
+
+Both (undo `./install.sh`):
+
+```bash
+gnome-extensions disable sticky-notes
+rm -rf ~/.local/share/gnome-shell/extensions/sticky-notes
+ninja -C apps/sticky-notes/app/_build uninstall
+rm -rf ~/.local/share/io.github.mauragas.sticky-notes   # optional: deletes your notes
+```
+
+## Tests
+
+```bash
+# Extension geometry helpers (in this directory, needs Node.js):
+npm test
+
+# App: TypeScript typecheck, desktop-file, schema, and AppStream validation:
+meson test -C apps/sticky-notes/app/_build
+
+# TypeScript typecheck on its own (after `yarn install` in app/):
+yarn --cwd app run typecheck
+```

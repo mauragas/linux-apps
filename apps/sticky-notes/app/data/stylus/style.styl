@@ -1,0 +1,49 @@
+@import 'colors.styl';
+@import 'notes.styl';
+@import 'util.styl';
+@import 'window-common.styl';
+
+for color, variables in colors {
+  link_color_name = join('_', 'link_color', color);
+  link_color_definition = join(
+    ' ',
+    link_color_name,
+    variables.link
+  );
+  @define-color {link_color_definition};
+}
+
+.text-view {
+  background-color: transparent;
+  color: inherit;
+}
+
+toolbarview.note-window {
+  .text-view, .bottom-bar, popover > arrow, popover > contents, .top-bar {
+    transition: background-color 0.35s, unquote("color") 0.25s;
+  }
+
+  &:not(:focus-within) {
+    & > .top-bar, & > .bottom-bar {
+      transition: 0.25s opacity ease-out;
+      opacity: 0;
+
+      &:hover {
+        opacity: 1;
+        transition: 0.25s opacity ease-in;
+      }
+    }
+  }
+
+  & > .top-bar, & > .bottom-bar {
+    &:backdrop > windowhandle {
+      filter: opacity(1);
+    }
+  }
+
+  for name, info in colors {
+    &.style-{name} {
+      window-paint(info.bg, info.fg, info.header);
+    }
+  }
+}

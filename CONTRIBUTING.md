@@ -15,7 +15,6 @@ Per-app build prerequisites are documented in each app's `README.md`
 ## Adding or changing an app
 
 - One app per directory under `apps/`, named in `kebab-case`.
-- Start from `apps/_template/` (see `apps/README.md`).
 - Keep build output out of git — the root `.gitignore` covers the usual
   artifacts (`build/`, `target/`, `node_modules/`, `*.AppImage`, `*.deb`, …).
   Add app-specific ignores locally rather than weakening the root rules.

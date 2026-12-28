@@ -1,0 +1,32 @@
+// Shared by style.styl (light) and style-dark.styl (dark); the entry
+// points differ only in which colour tokens they pass to window-paint().
+
+window-paint(bg, fg, header) {
+  background-color: bg;
+
+  .text-view, .bottom-bar, popover > arrow, popover > contents {
+    color: fg;
+    background-color: bg;
+  }
+
+  .top-bar {
+    color: fg;
+    background-color: header;
+  }
+
+  // Unfocused (backdrop) windows must keep the note colours;
+  // the theme would otherwise paint them with backdrop colours.
+  &:backdrop {
+    background-color: bg;
+
+    .text-view, .text-view > text, .bottom-bar, popover > arrow, popover > contents {
+      color: fg;
+      background-color: bg;
+    }
+
+    .top-bar {
+      color: fg;
+      background-color: header;
+    }
+  }
+}

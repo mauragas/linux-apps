@@ -1,0 +1,12 @@
+@import 'colors.styl';
+@import 'notes-dark.styl';
+@import 'util.styl';
+@import 'window-common.styl';
+
+toolbarview.note-window {
+  for name, info in colors {
+    &.style-{name} {
+      window-paint(info.bg_dark, info.fg_dark, info.header_dark);
+    }
+  }
+}

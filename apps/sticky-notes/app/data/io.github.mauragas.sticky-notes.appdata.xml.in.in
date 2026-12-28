@@ -1,0 +1,57 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+	<id>@app-id@</id>
+	<metadata_license>CC0-1.0</metadata_license>
+	<project_license>MIT</project_license>
+	<name>Sticky Notes</name>
+	<summary>Pin notes to your desktop</summary>
+	<description>
+		<p>
+			Sticky Notes is a simple sticky notes app for GNOME. It allows you to create
+			notes and format them.
+		</p>
+		<p>Current features:</p>
+		<ul>
+			<li>simple formatting (bold, italic, underline and strikethrough)</li>
+			<li>notes are restored if they were open when the application was closed</li>
+			<li>changing color of notes</li>
+			<li>dark theme support</li>
+		</ul>
+	</description>
+	<launchable type="desktop-id">@app-id@.desktop</launchable>
+	<url type="homepage">https://github.com/mauragas/linux-apps/tree/main/apps/sticky-notes</url>
+	<url type="bugtracker">https://github.com/mauragas/linux-apps/issues</url>
+	<url type="vcs-browser">https://github.com/mauragas/linux-apps/tree/main/apps/sticky-notes</url>
+	<url type="translate">https://github.com/mauragas/linux-apps/tree/main/apps/sticky-notes/app/po</url>
+	<developer id="io.github.mauragas">
+		<name>Karolis Mauragas</name>
+	</developer>
+	<translation type="gettext">sticky-notes</translation>
+	<requires>
+		<display_length compare="ge">360</display_length>
+	</requires>
+	<recommends>
+		<control>pointing</control>
+		<control>keyboard</control>
+		<control>touch</control>
+		<control>tablet</control>
+	</recommends>
+	<releases>
+		<release version="1.0.0" date="2026-12-28">
+			<description>
+				<p>First combined release of the Sticky Notes app and its GNOME Shell extension</p>
+				<ul>
+					<li>Standalone GTK app plus companion Shell extension that restores note window positions across restarts</li>
+					<li>One-command installer installs both the app and the extension</li>
+					<li>Notes keep their colours when unfocused</li>
+				</ul>
+			</description>
+		</release>
+	</releases>
+	<kudos>
+		<kudo>ModernToolkit</kudo>
+		<kudo>Notifications</kudo>
+	</kudos>
+	<content_rating type="oars-1.1" />
+	<provides>@app-id@.desktop</provides>
+</component>

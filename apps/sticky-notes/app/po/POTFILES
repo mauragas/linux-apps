@@ -1,0 +1,13 @@
+data/io.github.mauragas.sticky-notes.appdata.xml.in.in
+data/io.github.mauragas.sticky-notes.desktop.in.in
+data/io.github.mauragas.sticky-notes.gschema.xml.in
+data/ui/card.ui
+data/ui/help-overlay.ui
+data/ui/notes.ui
+data/ui/theme-selector.ui
+data/ui/window.ui
+src/application.ts
+src/styleselector.ts
+src/util.ts
+src/view.ts
+src/window.ts

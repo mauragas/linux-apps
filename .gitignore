@@ -1,0 +1,109 @@
+# --- OS & editors -------------------------------------------------------
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+.vscode/*
+!.vscode/extensions.json
+.idea/
+*.swp
+*.swo
+*~
+.kilo/
+
+# --- Secrets & local config --------------------------------------------
+.env
+.env.*
+!.env.example
+*.local
+
+# --- Logs & caches ------------------------------------------------------
+*.log
+.cache/
+
+# --- Generic build output ----------------------------------------------
+build/
+dist/
+out/
+bin/
+obj/
+target/
+*.o
+*.obj
+*.a
+*.lo
+*.la
+*.so
+*.so.*
+*.dll
+*.dylib
+*.exe
+*.pdb
+*.dSYM/
+
+# --- Linux packaging artifacts -----------------------------------------
+*.deb
+*.rpm
+*.tar.gz
+*.tar.xz
+*.tar.zst
+*.zip
+*.AppImage
+*.appimage
+*.flatpak
+.flatpak-builder/
+snap/
+*.snap
+*.pkg.tar.*
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+compile_commands.json
+meson-private/
+builddir/
+
+# --- Rust ---------------------------------------------------------------
+# (target/ covered above)
+
+# --- Go -----------------------------------------------------------------
+# Compiled binaries at repo/app root (keep `go build` -o ./bin/... output clean)
+*.test
+*.out
+
+# --- Python -------------------------------------------------------------
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.tox/
+
+# --- Node / Electron / Tauri -------------------------------------------
+node_modules/
+.npm/
+.pnpm-store/
+.yarn/cache/
+.next/
+.nuxt/
+.svelte-kit/
+.eslintcache
+src-tauri/target/
+
+# --- Qt / GTK generated files ------------------------------------------
+*.moc
+moc_*.cpp
+ui_*.h
+qrc_*.cpp
+*.qm
+*.gresource
+
+# --- Misc ---------------------------------------------------------------
+core
+core.*
+vgcore.*
+*.core
+.flatpak/

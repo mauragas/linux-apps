@@ -1,0 +1,75 @@
+# linux-apps
+
+A collection of small, open-source desktop applications for Linux.
+
+Each app lives in its own directory under [`apps/`](#repository-structure), is
+independently buildable, and ships with its own README, `.desktop` file, and
+icon. This repository is the home for them — not a single monolithic program.
+
+## Repository structure
+
+```
+linux-apps/
+├── apps/                  # One directory per application
+│   ├── _template/         # Copy-paste skeleton for a new app
+│   └── <app-name>/        # e.g. apps/my-app/
+│       ├── README.md
+│       ├── src/
+│       └── packaging/     # .desktop file, icon, Flatpak/AppImage specs
+├── .github/               # Issue / PR templates, CI
+├── CONTRIBUTING.md
+└── LICENSE                # MIT
+```
+
+## Applications
+
+| App | Description | Source |
+|-----|-------------|--------|
+| —   | *No apps yet. The first one will be added under `apps/`.* | |
+
+## Adding a new app
+
+1. Copy the template:
+
+   ```sh
+   cp -r apps/_template apps/<app-name>
+   ```
+
+   Use a short `kebab-case` name (e.g. `apps/system-monitor`).
+
+2. Fill in `apps/<app-name>/README.md`: what it does, dependencies, and exact
+   build / run / install instructions. A new app without working build
+   instructions is not done.
+
+3. Put source code in `src/` (or follow your stack's conventions — Rust,
+   Go, Python, C/C++, … — and ignore build output via the root `.gitignore`).
+
+4. Add Linux integration under `packaging/`:
+   - a `<app-name>.desktop` entry (validate with `desktop-file-validate`),
+   - an icon (`256×256` / `512×512` PNG or SVG, following the
+     [hicolor icon theme](https://specifications.freedesktop.org/icon-theme-spec/) spec),
+   - packaging where practical: Flatpak manifest, AppImage recipe, `.deb`/`PKGBUILD`, …
+
+5. Add a row for the app to the table above.
+
+See [`apps/README.md`](apps/README.md) for the conventions in full and
+[`CONTRIBUTING.md`](CONTRIBUTING.md) for general guidelines.
+
+## Getting started
+
+There are no mandatory runtime dependencies for the repository itself —
+it is just sources. Per-app prerequisites (compiler, toolkit, Python, …)
+are listed in each app's README. On Debian/Ubuntu, the usual build tools are:
+
+```sh
+sudo apt install git build-essential
+```
+
+## Contributing
+
+Contributions are welcome — see [`CONTRIBUTING.md`](CONTRIBUTING.md).
+
+## License
+
+Released under the [MIT License](LICENSE) unless an individual app states
+otherwise in its own directory.

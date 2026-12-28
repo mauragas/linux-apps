@@ -1,0 +1,28 @@
+# Normalize line endings: LF everywhere, regardless of checkout platform.
+* text=auto eol=lf
+
+# Scripts and desktop entries must stay LF (they break with CRLF on Linux).
+*.sh        text eol=lf
+*.desktop   text eol=lf
+*.service   text eol=lf
+Makefile    text eol=lf
+
+# Binary assets: never normalize or diff as text.
+*.png       binary
+*.jpg       binary
+*.jpeg      binary
+*.gif       binary
+*.ico       binary
+*.icns      binary
+*.svg       text
+*.woff      binary
+*.woff2     binary
+*.ttf       binary
+*.otf       binary
+*.AppImage  binary
+*.deb       binary
+*.rpm       binary
+*.gz        binary
+*.xz        binary
+*.zst       binary
+*.zip       binary

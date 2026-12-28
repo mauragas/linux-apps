@@ -1,0 +1,11 @@
+{
+  "recommendations": [
+    "editorconfig.editorconfig",
+    "tamasfe.even-better-toml",
+    "ms-vscode.cmake-tools",
+    "rust-lang.rust-analyzer",
+    "golang.go",
+    "ms-python.python",
+    "dbaeumer.vscode-eslint"
+  ]
+}

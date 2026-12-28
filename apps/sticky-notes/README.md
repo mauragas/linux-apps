@@ -89,10 +89,13 @@ them (relative to the monitor's work area) when the app reopens a note.
 Deleting that file is safe: positions are simply re-learned. Only
 individual note windows are tracked this way: the **All Notes** list
 window ("Sticky Notes") is deliberately left at the compositor's
-default (centred) placement, and popovers/menus — which GTK titles
-after the app, like the all-notes window — are never moved or saved,
-so opening All Notes from a note's menu cannot displace the notes or
-drop the list window on top of one.
+default (centred) placement, as are empty notes (titled
+"Sticky Note" until they have content) — restoring a new empty note
+to a previous empty note's saved rect is what made new notes jump —
+and popovers/menus — which GTK titles after the app, like the
+all-notes window — are never moved or saved, so opening All Notes
+from a note's menu cannot displace the notes or drop the list
+window on top of one.
 
 Without the extension (`--app-only`) the app still works fully — notes,
 formatting, colours, dark theme, and which notes were open are restored;
@@ -101,10 +104,10 @@ only window positions fall back to the compositor's default placement.
 **Compatibility:** GNOME Shell 46–48, Wayland and Xorg.
 
 > Limitations: windows are matched by title, which the app derives from
-> the first 20 characters of the note. Two notes starting alike (or empty
-> notes, titled "Sticky Note") share one saved position; a note whose
-> first line is exactly "Sticky Notes" would be treated as the
-> all-notes window and left at the default placement. Window-state
+> the first 20 characters of the note. Two notes starting alike share
+> one saved position; empty notes ("Sticky Note") and a note whose
+> first line is exactly "Sticky Notes" or "Sticky Note" are left at
+> the default placement instead of being restored. Window-state
 > titles are note-derived, so the state file may contain small note
 > snippets in plain text.
 

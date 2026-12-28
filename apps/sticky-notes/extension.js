@@ -6,7 +6,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {
     computeRelative,
-    isAllNotesWindowTitle,
+    isDefaultPlacementWindowTitle,
     rectFromRelative,
     rectsMatch,
     resolveMonitorIndex,
@@ -364,13 +364,14 @@ export default class StickyNotesExtension extends Extension {
                 this._scheduleRestore(window);
             return;
         }
-        // The all-notes window is not a note: leave it at the
-        // compositor's default placement instead of restoring it.
-        // This also stops the hidden client-leader window (same
-        // title) from claiming the title's restore slot ahead of the
-        // real window, which left it stranded at the default spot.
-        if (isAllNotesWindowTitle(title)) {
-            this._log('  all-notes window: keeping default placement, not restoring');
+        // All-notes and empty-note windows keep the compositor's
+        // default placement instead of a restored position (see
+        // isDefaultPlacementWindowTitle). This also stops the hidden
+        // client-leader window (same title as the all-notes window)
+        // from claiming that title's restore slot ahead of the real
+        // window, which left it stranded at the default spot.
+        if (isDefaultPlacementWindowTitle(title)) {
+            this._log('  default-placement window: keeping default placement, not restoring');
             return;
         }
         if (!isRetry && this._restoredTitles.has(title))
@@ -435,12 +436,14 @@ export default class StickyNotesExtension extends Extension {
         const title = window.get_title();
         if (!title)
             return;
-        // Never persist a position for the all-notes window (or for
-        // the same-titled client-leader/popover windows): nothing
-        // restores it, and a transient window closing after its
-        // restore grace would otherwise overwrite the entry with its
-        // own rect, dropping the all-notes window onto a note.
-        if (isAllNotesWindowTitle(title))
+        // Never persist a position for default-placement windows
+        // (all-notes, empty notes, and the same-titled
+        // client-leader/popover windows): nothing restores them,
+        // and a transient window closing after its restore grace
+        // would otherwise overwrite the shared title's entry with
+        // its own rect — dropping the all-notes window onto a note,
+        // or making the next new empty note jump to this one's spot.
+        if (isDefaultPlacementWindowTitle(title))
             return;
         if (this._isInRestoreGrace(window)) {
             this._log(`save suppressed during restore grace: "${title}"`);
@@ -503,12 +506,13 @@ export default class StickyNotesExtension extends Extension {
                 return {};
             // Keep only well-formed rects: a corrupt/tampered entry must
             // not propagate NaN/undefined geometry into move_resize_frame.
-            // The all-notes window's entry is dropped too: it is never
-            // restored or re-saved (see _restoreWindow), so keeping it
-            // would only leave a stale rect behind in the state file.
+            // Default-placement windows' entries (all-notes, empty
+            // notes) are dropped too: they are never restored or
+            // re-saved (see _restoreWindow), so keeping them would
+            // only leave stale rects behind in the state file.
             return Object.fromEntries(
                 Object.entries(parsed).filter(([title, v]) =>
-                    !isAllNotesWindowTitle(title)
+                    !isDefaultPlacementWindowTitle(title)
                     && v && typeof v === 'object'
                     && [v.x, v.y, v.width, v.height].every(Number.isFinite)));
         } catch (e) {

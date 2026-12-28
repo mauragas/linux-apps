@@ -42,19 +42,32 @@ export function rectsMatch(a, b, tolerance = 1) {
         && Math.abs(a.height - b.height) <= tolerance;
 }
 
-// Title of the all-notes (list) window: the AdwWindowTitle in notes.ui,
-// whose msgid is "Sticky Notes" in every locale. GTK also titles the
-// app's hidden client-leader window and every popover/menu toplevel
-// after the application name, which is the same msgid — so this one
-// title covers all three. None of them is a note: the all-notes window
-// deliberately keeps the compositor's default placement instead of a
-// restored position, and the transient windows must never claim the
-// title's saved position or overwrite it. (An empty note is titled
-// "Sticky Note", singular, and is a real note — not matched here.)
+// Titles of windows that are deliberately left at the compositor's
+// default placement and whose positions are never saved/restored:
+//
+// - "Sticky Notes": the all-notes (list) window (the AdwWindowTitle in
+//   notes.ui, same msgid in every locale). GTK also titles the app's
+//   hidden client-leader window and every popover/menu toplevel after
+//   the application name, which is the same msgid — so this one title
+//   covers all three, and none of them may claim the title's saved
+//   position or overwrite it.
+//
+// - "Sticky Note" (singular): the fallback title of an empty note
+//   window (see window.ts). Every new/empty note shares it, so
+//   restoring it would move a brand-new note to wherever some
+//   previous empty note was last saved — the visible "new note
+//   jumps" bug — and the extension's verify-retries would keep
+//   snapping it back while the user drags it into place. Empty notes
+//   are transient (the app deletes them on close), so leaving them
+//   at the default placement loses nothing; as soon as a note has
+//   content its title becomes content-derived and it participates
+//   in save/restore normally.
 export const ALL_NOTES_WINDOW_TITLE = 'Sticky Notes';
+export const EMPTY_NOTE_WINDOW_TITLE = 'Sticky Note';
 
-export function isAllNotesWindowTitle(title) {
-    return title === ALL_NOTES_WINDOW_TITLE;
+export function isDefaultPlacementWindowTitle(title) {
+    return title === ALL_NOTES_WINDOW_TITLE
+        || title === EMPTY_NOTE_WINDOW_TITLE;
 }
 
 export function resolveMonitorIndex(savedMonitor, monitors, primaryIndex) {

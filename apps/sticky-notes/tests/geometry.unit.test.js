@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
     computeRelative,
-    isAllNotesWindowTitle,
+    isDefaultPlacementWindowTitle,
     rectFromRelative,
     rectsMatch,
     resolveMonitorIndex,
@@ -134,24 +134,28 @@ test('disconnected saved monitor falls back to the primary monitor', () => {
     assert.equal(resolveMonitorIndex(saved, MONITORS, PRIMARY), PRIMARY);
 });
 
-test('the all-notes window title is recognised exactly', () => {
-    assert.equal(isAllNotesWindowTitle('Sticky Notes'), true);
+test('the all-notes and empty-note window titles are recognised exactly', () => {
+    assert.equal(isDefaultPlacementWindowTitle('Sticky Notes'), true);
+    // Singular: the fallback title every new/empty note window gets.
+    // Restoring a brand-new note to a previous empty note's saved
+    // rect is what made new notes jump.
+    assert.equal(isDefaultPlacementWindowTitle('Sticky Note'), true);
 });
 
-test('note titles are not mistaken for the all-notes window', () => {
-    // Empty notes are titled "Sticky Note" (singular) and note titles
-    // are derived from the first line of content, ellipsis included.
-    assert.equal(isAllNotesWindowTitle('Sticky Note'), false);
-    assert.equal(isAllNotesWindowTitle('For unfamiliar featu…'), false);
-    assert.equal(isAllNotesWindowTitle('Sticky Notes are great'), false);
+test('note titles are not mistaken for default-placement windows', () => {
+    // Note titles are derived from the first line of content,
+    // ellipsis included.
+    assert.equal(isDefaultPlacementWindowTitle('For unfamiliar featu…'), false);
+    assert.equal(isDefaultPlacementWindowTitle('Sticky Notes are great'), false);
+    assert.equal(isDefaultPlacementWindowTitle('Sticky Note: todo'), false);
 });
 
-test('missing or differently-cased titles are not the all-notes window', () => {
-    assert.equal(isAllNotesWindowTitle(null), false);
-    assert.equal(isAllNotesWindowTitle(undefined), false);
-    assert.equal(isAllNotesWindowTitle(''), false);
-    assert.equal(isAllNotesWindowTitle('sticky notes'), false);
-    assert.equal(isAllNotesWindowTitle('Sticky Notes '), false);
+test('missing or differently-cased titles are not default-placement windows', () => {
+    assert.equal(isDefaultPlacementWindowTitle(null), false);
+    assert.equal(isDefaultPlacementWindowTitle(undefined), false);
+    assert.equal(isDefaultPlacementWindowTitle(''), false);
+    assert.equal(isDefaultPlacementWindowTitle('sticky notes'), false);
+    assert.equal(isDefaultPlacementWindowTitle('Sticky Notes '), false);
 });
 
 test('missing saved monitor metadata resolves to the primary monitor', () => {

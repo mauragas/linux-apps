@@ -29,6 +29,10 @@ const REVEAL_FADE_MS = 200;
 const HOLD_POLL_MS = 100;
 const HOLD_MAX_POLLS = 25;
 const HOLD_TIMEOUT_MS = 6000;
+// Held windows are revealed together once every pending window's
+// rect matches its target (startup sync), or when this deadline
+// from the first held window expires — whichever comes first.
+const BARRIER_TIMEOUT_MS = 3000;
 const SAVE_DEBOUNCE_MS = 1500;
 const STATE_FILENAME = 'window-state.json';
 const DEBUG_LOGS = GLib.getenv('STICKY_NOTES_DEBUG') === '1'
@@ -74,6 +78,9 @@ export default class StickyNotesExtension extends Extension {
         this._restoreGraceUntil = new Map();
         this._heldHiddenWindows = new Set();
         this._heldRevealGeneration = new Map();
+        this._barrierPending = new Set();
+        this._barrierMatched = new Set();
+        this._barrierGeneration = 0;
 
         this._log(`enabled — loaded ${Object.keys(this._savedState).length} saved positions`);
 
@@ -91,6 +98,10 @@ export default class StickyNotesExtension extends Extension {
     }
 
     disable() {
+        // Unhide any windows still held hidden for restore first, so
+        // unloading never leaves a window invisible or its actor in
+        // a half-hidden state for the shell to trip over.
+        this._revealAllHeldWindows();
         // Invalidate any in-flight topology refresh so it cannot write
         // into a subsequent enable()'s state.
         this._topologyGeneration = (this._topologyGeneration ?? 0) + 1;
@@ -125,6 +136,8 @@ export default class StickyNotesExtension extends Extension {
         this._restoreGraceUntil = null;
         this._heldHiddenWindows = null;
         this._heldRevealGeneration = null;
+        this._barrierPending = null;
+        this._barrierMatched = null;
         this._timers = null;
     }
 
@@ -326,21 +339,67 @@ export default class StickyNotesExtension extends Extension {
         }
     }
 
-    _hideWindow(window) {
+    _hideWindow(window, enrollBarrier = false) {
         if (!this._heldHiddenWindows)
             return;
+        const alreadyHeld = this._heldHiddenWindows.has(window);
         this._heldHiddenWindows.add(window);
         this._ensureWindowHidden(window);
+        if (enrollBarrier)
+            this._enrollBarrier(window);
+        if (alreadyHeld)
+            return;
         this._log(`holding hidden until restored: "${window.get_title() || '(no title yet)'}"`);
         // Safety net: a held window must always be shown eventually,
         // even if its title/restore never settles.
         this._later(HOLD_TIMEOUT_MS, () => this._revealWindow(window));
     }
 
+    // Startup barrier: held windows are not revealed one by one as
+    // each lands, but together once every pending window's rect
+    // matches its saved target (or the barrier deadline passes).
+    // That is the "nothing shows until everything is in place, then
+    // all notes appear at once" sync point.
+    _enrollBarrier(window) {
+        if (!this._barrierPending)
+            return;
+        if (this._barrierPending.size === 0) {
+            const generation = ++this._barrierGeneration;
+            this._later(BARRIER_TIMEOUT_MS, () => {
+                if (this._barrierGeneration === generation)
+                    this._revealBarrier();
+            });
+        }
+        this._barrierPending.add(window);
+    }
+
+    _markHeldMatched(window) {
+        if (!this._barrierPending?.has(window)) {
+            this._revealWindow(window);
+            return;
+        }
+        this._barrierMatched?.add(window);
+        if ([...this._barrierPending].every((w) => this._barrierMatched.has(w)))
+            this._revealBarrier();
+    }
+
+    _revealBarrier() {
+        if (!this._barrierPending?.size)
+            return;
+        const windows = [...this._barrierPending];
+        this._barrierPending.clear();
+        this._barrierMatched?.clear();
+        this._log(`revealing ${windows.length} held window(s) together`);
+        for (const window of windows)
+            this._revealWindow(window);
+    }
+
     _revealWindow(window, fade = true) {
         if (!this._heldHiddenWindows?.delete(window))
             return;
         this._heldRevealGeneration?.delete(window);
+        this._barrierPending?.delete(window);
+        this._barrierMatched?.delete(window);
         const actor = this._windowActor(window);
         if (!actor)
             return;
@@ -360,21 +419,30 @@ export default class StickyNotesExtension extends Extension {
     // The title (and with it, the saved entry) may only arrive after
     // creation. Once it is known that no restore is needed, show the
     // window at its default placement right away; if a restore is
-    // needed, stay hidden and let the scheduled restore reveal it.
+    // needed, stay hidden, join the reveal barrier, and move now.
     _onHeldTitleChanged(window) {
         if (!this._heldHiddenWindows?.has(window))
             return;
-        if (!this._shouldHoldWindow(window))
+        if (!this._shouldHoldWindow(window)) {
             this._revealWindow(window, false);
-        else
-            this._ensureWindowHidden(window);
+            return;
+        }
+        this._ensureWindowHidden(window);
+        this._enrollBarrier(window);
+        try {
+            this._attemptRestore(window);
+        } catch (e) {
+            this._log(`restore on title arrival failed: ${e}`);
+        }
     }
 
     // Once a hidden restore move has been issued, wait until the
-    // frame rect actually matches the target, then fade the window
-    // in. If the move does not stick, stop polling and stay hidden:
-    // the verify retries re-attempt the move (still hidden) and
-    // reschedule this check, and the hold timeout reveals anyway.
+    // frame rect actually matches the target, then hand the window
+    // to the reveal barrier (all held windows appear together). If
+    // the move does not stick, stop polling and stay hidden: the
+    // verify retries re-attempt the move (still hidden) and
+    // reschedule this check, and the barrier/hold timeouts reveal
+    // anyway.
     _scheduleHeldReveal(window, target) {
         const generation = (this._heldRevealGeneration?.get(window) ?? 0) + 1;
         this._heldRevealGeneration?.set(window, generation);
@@ -396,7 +464,7 @@ export default class StickyNotesExtension extends Extension {
                 this._log(`frame rect unavailable: ${e}`);
             }
             if (rect && rectsMatch(rect, target)) {
-                this._revealWindow(window);
+                this._markHeldMatched(window);
                 return;
             }
             if (attempts < HOLD_MAX_POLLS)
@@ -407,8 +475,22 @@ export default class StickyNotesExtension extends Extension {
 
     // Run a restore attempt; if it moved a held-hidden window,
     // arrange for it to be faded in once the move has taken effect.
+    // Verify retries never move an already-revealed window: visible
+    // re-moves seconds after startup are exactly the "notes keep
+    // moving around" symptom. Placement is confirmed by the reveal
+    // poll before anything is shown; after that, the position is
+    // left alone (the user, the client, or the next save wins).
     _attemptRestore(window, isRetry = false) {
-        const target = this._restoreWindow(window, isRetry);
+        if (isRetry && !this._heldHiddenWindows?.has(window))
+            return null;
+        let target = this._restoreWindow(window, isRetry);
+        if (!target && !isRetry && this._heldHiddenWindows?.has(window)) {
+            // The immediate attempt at creation can be overridden by
+            // the initial client/compositor placement (which lands
+            // after window creation). While still hidden, reapply
+            // via the retry path (a no-op if the rect already matches).
+            target = this._restoreWindow(window, true);
+        }
         if (target && this._heldHiddenWindows?.has(window))
             this._scheduleHeldReveal(window, target);
         return target;
@@ -431,8 +513,19 @@ export default class StickyNotesExtension extends Extension {
         // are on screen already; hiding them now would just make
         // them vanish and fade back. Only windows created from now
         // on are held hidden until restored.
-        if (allowHold && this._shouldHoldWindow(window))
-            this._hideWindow(window);
+        if (allowHold && this._shouldHoldWindow(window)) {
+            this._hideWindow(window, true);
+            // Move now, while still unseen, instead of waiting out
+            // the settle delay: on X11 the actor may be re-shown by
+            // the shell on map, and a window already at its saved
+            // rect then never visibly jumps. The scheduled restore
+            // remains as the settle/retry path.
+            try {
+                this._attemptRestore(window);
+            } catch (e) {
+                this._log(`immediate restore failed (scheduled retry follows): ${e}`);
+            }
+        }
         this._scheduleRestore(window);
 
         const signals = [
@@ -451,6 +544,8 @@ export default class StickyNotesExtension extends Extension {
                 this._restoreGraceUntil.delete(window);
                 this._heldHiddenWindows?.delete(window);
                 this._heldRevealGeneration?.delete(window);
+                this._barrierPending?.delete(window);
+                this._barrierMatched?.delete(window);
             }),
         ];
         this._trackedWindows.set(window, signals);
@@ -623,13 +718,38 @@ export default class StickyNotesExtension extends Extension {
         };
     }
 
+    _revealAllHeldWindows() {
+        if (!this._heldHiddenWindows)
+            return;
+        for (const window of this._heldHiddenWindows) {
+            try {
+                const actor = this._windowActor(window);
+                if (actor) {
+                    actor.visible = true;
+                    actor.opacity = 255;
+                }
+            } catch (e) {
+                this._log(`failed to reveal held window on disable: ${e}`);
+            }
+        }
+        this._heldHiddenWindows.clear();
+        this._heldRevealGeneration?.clear();
+        this._barrierPending?.clear();
+        this._barrierMatched?.clear();
+    }
+
     _saveAllPositions() {
         if (!this._savedState)
             return;
         const windows = this._getStickyWindows();
         this._log(`saveAllPositions: ${windows.length} windows`);
-        for (const w of windows)
-            this._saveWindowPosition(w);
+        for (const w of windows) {
+            try {
+                this._saveWindowPosition(w);
+            } catch (e) {
+                this._log(`save position failed on disable: ${e}`);
+            }
+        }
         this._writeState(this._savedState);
     }
 

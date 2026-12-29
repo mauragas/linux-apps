@@ -6,7 +6,7 @@ import Gtk from "gi://Gtk?version=4.0";
 import Gdk from "gi://Gdk?version=4.0";
 
 import { StickyNotes } from "./notes.js";
-import { Note, settings } from "./util.js";
+import { ensure_style_colors_provider, Note, settings } from "./util.js";
 import {
   delete_note as delete_note_from_store,
   load_notes,
@@ -466,6 +466,7 @@ export class Application extends Adw.Application {
     }
     setColorScheme();
     settings.connect("changed::color-scheme", setColorScheme);
+    ensure_style_colors_provider();
   }
 }
 

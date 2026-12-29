@@ -48,5 +48,57 @@
 			<summary>Start on boot</summary>
 			<description>Whether Sticky Notes starts automatically at login. The XDG autostart entry in ~/.config/autostart is authoritative; this setting mirrors the last state seen in Preferences</description>
 		</key>
+		<key name="default-note-width" type="i">
+			<range min="120" max="3840" />
+			<default>300</default>
+			<summary>New note default width</summary>
+			<description>The default width of a newly created sticky note</description>
+		</key>
+		<key name="default-note-height" type="i">
+			<range min="120" max="3840" />
+			<default>300</default>
+			<summary>New note default height</summary>
+			<description>The default height of a newly created sticky note</description>
+		</key>
+		<key name="font" type="s">
+			<default>''</default>
+			<summary>Note font</summary>
+			<description>Pango font description (e.g. &quot;Sans Bold 12&quot;) applied to note text. Empty means use the system default font</description>
+		</key>
+		<key name="style-color-yellow" type="s">
+			<default>''</default>
+			<summary>Custom style 1 colors</summary>
+			<description>Custom colors for note style 1 as eight &quot;;&quot;-separated hex values (background, header, text, selection, link, dark background, dark header, dark text). Empty fields and an empty value use the built-in palette</description>
+		</key>
+		<key name="style-color-pink" type="s">
+			<default>''</default>
+			<summary>Custom style 2 colors</summary>
+			<description>Custom colors for note style 2 as eight &quot;;&quot;-separated hex values (background, header, text, selection, link, dark background, dark header, dark text). Empty fields and an empty value use the built-in palette</description>
+		</key>
+		<key name="style-color-green" type="s">
+			<default>''</default>
+			<summary>Custom style 3 colors</summary>
+			<description>Custom colors for note style 3 as eight &quot;;&quot;-separated hex values (background, header, text, selection, link, dark background, dark header, dark text). Empty fields and an empty value use the built-in palette</description>
+		</key>
+		<key name="style-color-purple" type="s">
+			<default>''</default>
+			<summary>Custom style 4 colors</summary>
+			<description>Custom colors for note style 4 as eight &quot;;&quot;-separated hex values (background, header, text, selection, link, dark background, dark header, dark text). Empty fields and an empty value use the built-in palette</description>
+		</key>
+		<key name="style-color-blue" type="s">
+			<default>''</default>
+			<summary>Custom style 5 colors</summary>
+			<description>Custom colors for note style 5 as eight &quot;;&quot;-separated hex values (background, header, text, selection, link, dark background, dark header, dark text). Empty fields and an empty value use the built-in palette</description>
+		</key>
+		<key name="style-color-gray" type="s">
+			<default>''</default>
+			<summary>Custom style 6 colors</summary>
+			<description>Custom colors for note style 6 as eight &quot;;&quot;-separated hex values (background, header, text, selection, link, dark background, dark header, dark text). Empty fields and an empty value use the built-in palette</description>
+		</key>
+		<key name="style-color-charcoal" type="s">
+			<default>''</default>
+			<summary>Custom style 7 colors</summary>
+			<description>Custom colors for note style 7 as eight &quot;;&quot;-separated hex values (background, header, text, selection, link, dark background, dark header, dark text). Empty fields and an empty value use the built-in palette</description>
+		</key>
 	</schema>
 </schemalist>

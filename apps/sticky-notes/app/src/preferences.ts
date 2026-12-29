@@ -1,9 +1,22 @@
 import Adw from "gi://Adw";
+import Gdk from "gi://Gdk?version=4.0";
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
+import Gtk from "gi://Gtk?version=4.0";
+import Pango from "gi://Pango";
 
 import type { Application } from "./application.js";
-import { settings } from "./util.js";
+import {
+  customizable_styles,
+  parse_style_colors,
+  settings,
+  STYLE_COLOR_DEFAULTS,
+  STYLE_COLOR_FIELDS,
+  Style,
+  StyleColors,
+  style_color_key,
+  styles,
+} from "./util.js";
 
 const APP_ID = "io.github.mauragas.sticky-notes";
 const DESKTOP_ID = `${APP_ID}.desktop`;
@@ -151,6 +164,49 @@ export function set_start_on_boot_enabled(enabled: boolean) {
   }
 }
 
+type StyleColorField = (typeof STYLE_COLOR_FIELDS)[number];
+
+// Fields shown in the Colors page: the active mode's bg/header/fg
+// plus the mode-shared ink/link (see slot_for in
+// show_preferences_window).
+const COLOR_DISPLAY_FIELDS = ["bg", "header", "fg", "ink", "link"] as const;
+type ColorDisplayField = (typeof COLOR_DISPLAY_FIELDS)[number];
+
+const STYLE_COLOR_FIELD_LABELS: Record<ColorDisplayField, string> = {
+  bg: _("Background"),
+  header: _("Header"),
+  fg: _("Text"),
+  ink: _("Selection"),
+  link: _("Link"),
+};
+
+function rgba_from_hex(hex: string) {
+  const rgba = new Gdk.RGBA();
+  rgba.parse(hex);
+  return rgba;
+}
+
+function hex_from_rgba(rgba: Gdk.RGBA) {
+  const channel = (value: number) =>
+    Math.round(Math.min(1, Math.max(0, value)) * 255)
+      .toString(16)
+      .padStart(2, "0");
+  return `#${channel(rgba.red)}${channel(rgba.green)}${channel(rgba.blue)}`;
+}
+
+/** Font description to show in the picker: the setting, or the system font. */
+function current_font_desc() {
+  let font = "";
+  try {
+    font = settings.get_string("font");
+  } catch {
+    font = "";
+  }
+  if (font) return Pango.FontDescription.from_string(font);
+  const system = Gtk.Settings.get_default()?.gtk_font_name;
+  return Pango.FontDescription.from_string(system ?? "Sans 11");
+}
+
 export function show_preferences_window(application: Application) {
   if (preferences_window) {
     preferences_window.present();
@@ -171,6 +227,167 @@ export function show_preferences_window(application: Application) {
     title: _("General"),
     icon_name: "preferences-system-symbolic",
   });
+
+  // -- Appearance ---------------------------------------------------------
+
+  const appearance_group = new Adw.PreferencesGroup({
+    title: _("Appearance"),
+  });
+
+  const scheme_labels = [
+    _("Follow System Style"),
+    _("Light"),
+    _("Prefer Light"),
+    _("Prefer Dark"),
+    _("Dark"),
+  ];
+  const clamp_scheme = (value: number) =>
+    Math.min(scheme_labels.length - 1, Math.max(0, value));
+  const scheme_row = new Adw.ComboRow({
+    title: _("Color Scheme"),
+    model: Gtk.StringList.new(scheme_labels),
+    selected: clamp_scheme(settings.get_int("color-scheme")),
+  });
+  let scheme_updating = false;
+  scheme_row.connect("notify::selected", () => {
+    if (!scheme_updating) {
+      settings.set_int("color-scheme", scheme_row.selected);
+    }
+  });
+  settings.connect("changed::color-scheme", () => {
+    const value = clamp_scheme(settings.get_int("color-scheme"));
+    if (value !== scheme_row.selected) {
+      scheme_updating = true;
+      scheme_row.selected = value;
+      scheme_updating = false;
+    }
+  });
+  appearance_group.add(scheme_row);
+  page.add(appearance_group);
+
+  // -- Notes --------------------------------------------------------------
+
+  const notes_group = new Adw.PreferencesGroup({
+    title: _("Notes"),
+    description: _("Defaults for newly created notes."),
+  });
+
+  const style_index = styles.indexOf(
+    settings.get_enum("default-style") as Style,
+  );
+  const style_row = new Adw.ComboRow({
+    title: _("Default Style"),
+    // Numbered, not color-named: colors are customizable below.
+    model: Gtk.StringList.new(
+      styles.map((_style, i) => `${_("Style")} ${i + 1}`),
+    ),
+    selected: style_index >= 0 ? style_index : 0,
+  });
+  let style_updating = false;
+  style_row.connect("notify::selected", () => {
+    if (!style_updating) {
+      settings.set_enum("default-style", styles[style_row.selected]);
+    }
+  });
+  settings.connect("changed::default-style", () => {
+    const index = styles.indexOf(settings.get_enum("default-style") as Style);
+    if (index >= 0 && index !== style_row.selected) {
+      style_updating = true;
+      style_row.selected = index;
+      style_updating = false;
+    }
+  });
+  notes_group.add(style_row);
+
+  const make_size_row = (key: string, title: string) => {
+    const size_row = new Adw.SpinRow({
+      title,
+      adjustment: new Gtk.Adjustment({
+        lower: 120,
+        upper: 3840,
+        step_increment: 10,
+        page_increment: 100,
+      }),
+      digits: 0,
+    });
+    size_row.add_suffix(
+      new Gtk.Label({ label: _("px"), css_classes: ["dim-label"] }),
+    );
+    settings.bind(key, size_row, "value", Gio.SettingsBindFlags.DEFAULT);
+    return size_row;
+  };
+  notes_group.add(make_size_row("default-note-width", _("Default Width")));
+  notes_group.add(make_size_row("default-note-height", _("Default Height")));
+
+  const confirm_row = new Adw.SwitchRow({
+    title: _("Confirm Note Deletion"),
+    subtitle: _("Ask before deleting a note"),
+  });
+  settings.bind(
+    "confirm-delete",
+    confirm_row,
+    "active",
+    Gio.SettingsBindFlags.DEFAULT,
+  );
+  notes_group.add(confirm_row);
+
+  page.add(notes_group);
+
+  // -- Text ---------------------------------------------------------------
+
+  const text_group = new Adw.PreferencesGroup({
+    title: _("Text"),
+  });
+
+  const font_row = new Adw.ActionRow({
+    title: _("Font"),
+  });
+  const font_button = new Gtk.FontDialogButton({
+    font_desc: current_font_desc(),
+    use_font: true,
+    use_size: true,
+    // See the GtkColorDialogButton note below: GTK 4.14 fails to
+    // create the font dialog lazily as well.
+    dialog: new Gtk.FontDialog(),
+  });
+  const font_reset = new Gtk.Button({
+    icon_name: "edit-clear-symbolic",
+    tooltip_text: _("Use System Font"),
+    visible: false,
+    css_classes: ["flat"],
+  });
+  font_row.add_suffix(font_reset);
+  font_row.add_suffix(font_button);
+
+  let font_updating = false;
+  const update_font_row = () => {
+    let font = "";
+    try {
+      font = settings.get_string("font");
+    } catch {
+      font = "";
+    }
+    font_row.subtitle = font ? font : _("System Default");
+    font_reset.visible = !!font;
+    font_updating = true;
+    font_button.font_desc = current_font_desc();
+    font_updating = false;
+  };
+  font_button.connect("notify::font-desc", () => {
+    if (font_updating) return;
+    const desc = font_button.font_desc;
+    if (desc) settings.set_string("font", desc.to_string());
+  });
+  font_reset.connect("clicked", () => {
+    settings.set_string("font", "");
+  });
+  settings.connect("changed::font", update_font_row);
+  update_font_row();
+  text_group.add(font_row);
+
+  page.add(text_group);
+
+  // -- Startup ------------------------------------------------------------
 
   const group = new Adw.PreferencesGroup({
     title: _("Startup"),
@@ -200,5 +417,165 @@ export function show_preferences_window(application: Application) {
 
   page.add(group);
   prefs.add(page);
+
+  // -- Colors -------------------------------------------------------------
+
+  const colors_page = new Adw.PreferencesPage({
+    title: _("Colors"),
+    icon_name: "preferences-color-symbolic",
+  });
+  const colors_group = new Adw.PreferencesGroup();
+
+  // The rows edit whichever palette is currently active (light or
+  // dark); the other mode's values are preserved untouched. Showing
+  // both palettes side by side invited editing the inactive mode's
+  // invisible fields.
+  const style_manager = Adw.StyleManager.get_default();
+  const slot_for = (field: ColorDisplayField): StyleColorField =>
+    style_manager.dark
+      ? field === "bg"
+        ? "bg_dark"
+        : field === "header"
+          ? "header_dark"
+          : field === "fg"
+            ? "fg_dark"
+            : field
+      : field;
+  const update_colors_description = () => {
+    colors_group.description = style_manager.dark
+      ? _(
+        "Editing the dark palette — changes apply to the dark appearance. Style 8 follows your system theme and cannot be customized.",
+      )
+      : _(
+        "Editing the light palette — changes apply to the light appearance. Style 8 follows your system theme and cannot be customized.",
+      );
+  };
+  update_colors_description();
+
+  // Color edits are buffered here and only written to settings when
+  // the Preferences window closes. Writing on every picker change
+  // churned dconf + the style provider (full restyle) underneath the
+  // open chooser dialog, which wedged the window in the real echoes
+  // session (Preferences could no longer be closed). On close, all
+  // buffered palettes persist at once and the provider restyles
+  // every existing note according to its style number/class.
+  interface ColorStyleState {
+    key: string;
+    values: StyleColors;
+    customized: boolean;
+    dirty: boolean;
+    cleared: boolean;
+  }
+  const color_states: ColorStyleState[] = [];
+  let colors_persisted = false;
+  const persist_colors = () => {
+    if (colors_persisted) return;
+    colors_persisted = true;
+    for (const state of color_states) {
+      if (state.cleared) {
+        settings.set_string(state.key, "");
+      } else if (state.dirty) {
+        settings.set_string(
+          state.key,
+          STYLE_COLOR_FIELDS.map((f) => state.values[f]).join(";"),
+        );
+      }
+    }
+  };
+  prefs.connect("close-request", () => {
+    persist_colors();
+  });
+  prefs.connect("destroy", persist_colors);
+
+  const refreshers: Array<() => void> = [];
+  for (const style of customizable_styles) {
+    const key = style_color_key(style);
+    let stored = "";
+    try {
+      stored = settings.get_string(key);
+    } catch {
+      stored = "";
+    }
+    const values: StyleColors = parse_style_colors(stored, style);
+    let customized = !!stored;
+    const state: ColorStyleState = {
+      key,
+      values,
+      customized,
+      dirty: false,
+      cleared: false,
+    };
+    color_states.push(state);
+
+    const expander = new Adw.ExpanderRow({
+      title: `${_("Style")} ${styles.indexOf(style) + 1}`,
+      subtitle: customized ? values[slot_for("bg")] : _("Default"),
+    });
+
+    let refreshing = false;
+    const buttons = new Map<ColorDisplayField, Gtk.ColorDialogButton>();
+    const refresh = () => {
+      refreshing = true;
+      for (const field of COLOR_DISPLAY_FIELDS) {
+        buttons.get(field)!.rgba = rgba_from_hex(values[slot_for(field)]);
+      }
+      expander.subtitle = customized ? values[slot_for("bg")] : _("Default");
+      refreshing = false;
+    };
+    refreshers.push(refresh);
+
+    for (const field of COLOR_DISPLAY_FIELDS) {
+      const color_row = new Adw.ActionRow({
+        title: STYLE_COLOR_FIELD_LABELS[field],
+      });
+      // GTK 4.14's GtkColorDialogButton fails to create its dialog
+      // lazily (`gtk_color_dialog_choose_rgba: assertion
+      // 'GTK_IS_COLOR_DIALOG (self)' failed`, chooser never opens),
+      // so pass an explicit GtkColorDialog. Same for the font
+      // chooser button.
+      const button = new Gtk.ColorDialogButton({
+        rgba: rgba_from_hex(values[slot_for(field)]),
+        dialog: new Gtk.ColorDialog(),
+      });
+      button.connect("notify::rgba", () => {
+        if (refreshing || !button.rgba) return;
+        values[slot_for(field)] = hex_from_rgba(button.rgba);
+        customized = true;
+        state.customized = true;
+        state.dirty = true;
+        state.cleared = false;
+        expander.subtitle = values[slot_for("bg")];
+      });
+      color_row.add_suffix(button);
+      expander.add_row(color_row);
+      buttons.set(field, button);
+    }
+
+    const reset_row = new Adw.ActionRow({ title: _("Reset to Defaults") });
+    const reset_button = new Gtk.Button({
+      label: _("Reset"),
+      css_classes: ["flat"],
+    });
+    reset_button.connect("clicked", () => {
+      Object.assign(values, STYLE_COLOR_DEFAULTS.get(style)!);
+      customized = false;
+      state.customized = false;
+      state.dirty = false;
+      state.cleared = true;
+      refresh();
+    });
+    reset_row.add_suffix(reset_button);
+    expander.add_row(reset_row);
+
+    colors_group.add(expander);
+  }
+
+  style_manager.connect("notify::dark", () => {
+    update_colors_description();
+    for (const refresh of refreshers) refresh();
+  });
+
+  colors_page.add(colors_group);
+  prefs.add(colors_page);
   prefs.present();
 }

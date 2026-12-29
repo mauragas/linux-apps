@@ -87,8 +87,9 @@ extension tracks Sticky Notes windows, saves their rect + monitor after
 `~/.local/state/gnome-shell/sticky-notes/window-state.json`, and restores
 them (relative to the monitor's work area) when the app reopens a note.
 A note with a saved position is kept hidden while its rect is
-reapplied, then faded in at the correct place — notes never flash at
-the compositor's default placement and jump afterwards. (Notes
+reapplied, and starting notes are only faded in together once every
+one of them is in place — notes never flash at the compositor's
+default placement, jump afterwards, or pop in one by one. (Notes
 without a saved position, and windows that already existed when the
 extension was enabled mid-session, are shown at once as before.)
 Deleting that file is safe: positions are simply re-learned. Only

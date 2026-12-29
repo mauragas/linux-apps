@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Mouse Control
+GenericName=Mouse settings
+Comment=Configure DPI, buttons, SmartShift and scrolling for your mouse
+Exec=mouse-control
+Icon=io.github.mauragas.mouse-control
+Terminal=false
+Categories=Settings;HardwareSettings;
+StartupWMClass=io.github.mauragas.mouse-control

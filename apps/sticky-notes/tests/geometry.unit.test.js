@@ -381,3 +381,20 @@ test('snap: degenerate work area is ignored, notes still snap', () => {
         {rects: [other], workArea: rect(0, 0, 0, 0)});
     assert.equal(res.rect.x, 700);
 });
+
+test('snap resize: corner guide spans reach the snapped corner', () => {
+    // X snaps flush to the work-area right edge (700), Y snaps to the other
+    // note's top (500). The horizontal guide must span the *snapped* width
+    // (to=700), not the pre-snap right edge (696).
+    const other = rect(400, 500, 100, 10);
+    const wa = rect(0, 0, 700, 1040);
+    const res = computeSnap(rect(100, 100, 596, 396), {
+        rects: [other], workArea: wa, mode: 'resize',
+        resizeEdges: {x: 'end', y: 'end'},
+    });
+    assert.equal(res.rect.width, 600);
+    assert.equal(res.rect.height, 400);
+    const h = res.guides.find(g => g.orientation === 'h');
+    assert.equal(h.at, 500);
+    assert.equal(h.to, 700);
+});

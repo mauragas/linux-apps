@@ -859,11 +859,30 @@ export default class StickyNotesExtension extends Extension {
         const ops = Meta.GrabOp;
         if (op === ops.MOVING || op === ops.KEYBOARD_MOVING)
             return {mode: 'move', edges: {x: null, y: null}};
+        // Keyboard resize (Alt+F8) always *begins* as KEYBOARD_RESIZING_UNKNOWN;
+        // Mutter picks the direction internally on the first arrow key and
+        // emits no new grab-op-begin, so the dragged edges are inferred per
+        // tick from frame changes instead (see _snapTick). The directional
+        // KEYBOARD_RESIZING_* ops are kept for completeness.
+        if (op === ops.KEYBOARD_RESIZING_UNKNOWN)
+            return {mode: 'resize', edges: {x: null, y: null}, keyboardResize: true};
         for (const [suffix, edges] of Object.entries(RESIZE_EDGE_BY_SUFFIX)) {
             if (op === ops[`RESIZING_${suffix}`] || op === ops[`KEYBOARD_RESIZING_${suffix}`])
                 return {mode: 'resize', edges};
         }
         return null;
+    }
+
+    // Which resize edges moved between two frame rects (keyboard resize).
+    _inferResizedEdges(prev, curr) {
+        if (!prev || !curr)
+            return {x: null, y: null};
+        return {
+            x: curr.x !== prev.x ? 'start'
+                : (curr.x + curr.width !== prev.x + prev.width ? 'end' : null),
+            y: curr.y !== prev.y ? 'start'
+                : (curr.y + curr.height !== prev.y + prev.height ? 'end' : null),
+        };
     }
 
     _isSnapEligibleWindow(window) {
@@ -886,10 +905,25 @@ export default class StickyNotesExtension extends Extension {
         const decoded = this._decodeSnapGrabOp(grabOp);
         if (!decoded || !this._isSnapEligibleWindow(window))
             return;
+        let startRect = null;
+        try {
+            const r = rectOf(window.get_frame_rect());
+            if (r.width > 0 && r.height > 0
+                && [r.x, r.y, r.width, r.height].every(Number.isFinite))
+                startRect = r;
+        } catch (e) {
+            this._log(`snap grab-start rect unavailable: ${e}`);
+        }
         const drag = {
             window,
             mode: decoded.mode,
             edges: decoded.edges,
+            keyboardResize: !!decoded.keyboardResize,
+            // Grab-start frame: drop snap is skipped when the window ends
+            // where it started (click without moving, or Esc-cancel, both of
+            // which report the start rect at grab-op-end).
+            startRect,
+            lastFrame: startRect,
             active: {x: null, y: null},
             result: null,
             pollId: 0,
@@ -920,6 +954,10 @@ export default class StickyNotesExtension extends Extension {
         try {
             const frame = rectOf(window.get_frame_rect());
             if (!Number.isFinite(frame.x) || frame.width <= 0 || frame.height <= 0)
+                return;
+            // Click without moving, or Esc-cancelled grab (Mutter restores
+            // the grab-start rect): never shift a note the user did not move.
+            if (drag.startRect && rectsMatch(frame, drag.startRect, 0))
                 return;
             const {rects, workArea} = this._snapTargetsFor(window);
             const result = computeSnap(frame, {
@@ -960,9 +998,11 @@ export default class StickyNotesExtension extends Extension {
         const monitor = window.get_monitor();
         const ws = global.workspace_manager.get_active_workspace();
         for (const w of this._trackedWindows?.keys() ?? []) {
+            // Same eligibility as the dragged window (tracked NORMAL note,
+            // not all-notes/maximized/held/restoring), plus same-monitor /
+            // same-workspace placement for the target set.
             if (w === window || w.minimized
-                || w.get_window_type() !== Meta.WindowType.NORMAL
-                || w.get_title() === ALL_NOTES_WINDOW_TITLE
+                || !this._isSnapEligibleWindow(w)
                 || w.get_monitor() !== monitor
                 || (ws && w.get_workspace() !== ws))
                 continue;
@@ -1013,6 +1053,16 @@ export default class StickyNotesExtension extends Extension {
         if (!frame || frame.width <= 0 || frame.height <= 0
             || ![frame.x, frame.y, frame.width, frame.height].every(Number.isFinite))
             return true;
+        if (drag.keyboardResize) {
+            // Direction is chosen internally by Mutter after grab-begin;
+            // accumulate whichever edges have moved since the last tick.
+            const inferred = this._inferResizedEdges(drag.lastFrame, frame);
+            if (inferred.x)
+                drag.edges.x = inferred.x;
+            if (inferred.y)
+                drag.edges.y = inferred.y;
+        }
+        drag.lastFrame = frame;
         const {rects, workArea} = this._snapTargetsFor(window);
         const result = computeSnap(frame, {
             rects, workArea, gap: this._snapSettings.gap,
@@ -1059,7 +1109,10 @@ export default class StickyNotesExtension extends Extension {
         actor.set_position(Math.round(x), Math.round(y));
         actor.set_size(Math.round(width), Math.round(height));
         actor.visible = true;
-        actor.raise_top();
+        // raise_top() was removed with the Clutter.Container API (GNOME 46);
+        // set_child_above_sibling with a null sibling puts the actor last
+        // (topmost) among the stage's children, above all window actors.
+        global.stage.set_child_above_sibling(actor, null);
     }
 
     _showSnapOverlay(result) {

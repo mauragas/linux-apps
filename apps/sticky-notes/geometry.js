@@ -144,10 +144,16 @@ export const SNAP_RELEASE_PX = 12;
 
 const SNAP_KIND_PRIORITY = {adjacent: 0, align: 1, spacing: 2, workarea: 3};
 
+// Upper bound for the snap gap. Keep in sync with the `snap-gap` range in
+// app/data/io.github.mauragas.sticky-notes.gschema.xml.in and SNAP_GAP_MAX
+// in app/src/preferences.ts (the schema range is the user-visible source;
+// this clamp is the extension-side guard for values written by any tool).
+export const SNAP_GAP_MAX_PX = 64;
+
 export function sanitizeSnapGap(gap) {
     if (!Number.isFinite(gap))
         return 0;
-    return Math.min(Math.max(Math.round(gap), 0), 64);
+    return Math.min(Math.max(Math.round(gap), 0), SNAP_GAP_MAX_PX);
 }
 
 const axisStart = (r, axis) => (axis === 'x' ? r.x : r.y);
@@ -280,7 +286,7 @@ function moveCandidates(axis, rect, targets, workArea, gap, snappedRect) {
 // Resize-mode candidates for one axis: only the dragged edge is a probe; its
 // candidate positions are every neighbour edge/centre, both flush offsets,
 // and the work-area edges/centre.
-function resizeCandidates(axis, edge, rect, targets, workArea, gap) {
+function resizeCandidates(axis, edge, rect, targets, workArea, gap, snappedRect) {
     const start = axisStart(rect, axis);
     const size = axisSize(rect, axis);
     const end = start + size;
@@ -294,7 +300,7 @@ function resizeCandidates(axis, edge, rect, targets, workArea, gap) {
         const newSize = edge === 'end' ? Math.round(newEdgePos) - start : end - Math.round(newEdgePos);
         if (newSize < 1)
             return;
-        const cand = makeCandidate(axis, kind, key, newStart, rect, rect, target);
+        const cand = makeCandidate(axis, kind, key, newStart, rect, snappedRect ?? rect, target);
         cand.delta = Math.round(newEdgePos) - edgePos;
         cand.badStart = newStart;
         cand.newSize = newSize;
@@ -381,7 +387,7 @@ export function computeSnap(rect, options = {}) {
             const edge = edges[axis];
             if (edge !== 'start' && edge !== 'end')
                 continue;
-            candidates = resizeCandidates(axis, edge, rect, targets, workArea, gap);
+            candidates = resizeCandidates(axis, edge, rect, targets, workArea, gap, snappedRect);
             // Resize candidates are expressed as edge deltas; normalise into
             // start/size deltas for the shared picker/hysteresis logic by
             // keeping delta as the edge movement (already set above).

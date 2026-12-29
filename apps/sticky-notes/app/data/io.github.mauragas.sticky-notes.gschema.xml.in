@@ -70,6 +70,7 @@
 			<summary>Snap notes together when dragging</summary>
 			<description>When a note is dragged or resized near another note or a screen edge, snap it into alignment and show alignment guides. Requires the GNOME Shell extension to take effect. Hold Ctrl during a drag to suspend snapping for that drag</description>
 		</key>
+		<!-- Range max must stay in sync with SNAP_GAP_MAX_PX in the extension's geometry.js and SNAP_GAP_MAX in app/src/preferences.ts -->
 		<key name="snap-gap" type="i">
 			<range min="0" max="64" />
 			<default>0</default>

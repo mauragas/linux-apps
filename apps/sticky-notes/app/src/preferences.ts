@@ -399,12 +399,15 @@ export function show_preferences_window(application: Application) {
   );
   arrangement_group.add(snap_row);
 
+  // Keep in sync with the `snap-gap` schema range and SNAP_GAP_MAX_PX in
+  // the extension's geometry.js (see the schema key comment).
+  const SNAP_GAP_MAX = 64;
   const gap_row = new Adw.SpinRow({
     title: _("Snap Gap"),
     subtitle: _("Space kept between notes tiled edge-to-edge"),
     adjustment: new Gtk.Adjustment({
       lower: 0,
-      upper: 64,
+      upper: SNAP_GAP_MAX,
       step_increment: 1,
       page_increment: 8,
     }),

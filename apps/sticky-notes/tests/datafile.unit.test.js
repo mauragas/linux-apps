@@ -74,6 +74,7 @@ test('sanitizePositions keeps only finite rects with non-default titles', () => 
         'Good title': entry,
         'Sticky Notes': rect(0, 0, 100, 100),   // all-notes: default placement
         'Sticky Note': rect(0, 0, 100, 100),    // empty note: default placement
+        'Preferences': rect(0, 0, 100, 100),    // preferences: not a note, never saved/restored
         'NaN width': {x: 0, y: 0, width: NaN, height: 10},
         'Missing fields': {x: 0},
         'Not an object': 'oops',

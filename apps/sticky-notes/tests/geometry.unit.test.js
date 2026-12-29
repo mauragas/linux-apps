@@ -7,6 +7,7 @@ import {
     computeRelative,
     computeSnap,
     isDefaultPlacementWindowTitle,
+    isPreferencesWindowTitle,
     rectFromRelative,
     rectsMatch,
     resolveMonitorIndex,
@@ -145,6 +146,29 @@ test('the all-notes and empty-note window titles are recognised exactly', () => 
     // Restoring a brand-new note to a previous empty note's saved
     // rect is what made new notes jump.
     assert.equal(isDefaultPlacementWindowTitle('Sticky Note'), true);
+});
+
+test('the Preferences window title is a default-placement title', () => {
+    // Preferences is not a note: as an independent NORMAL window it
+    // was tracked like one and blinked (held hidden, moved to its
+    // saved rect, faded in) on every open. Default placement means
+    // it is never held, restored, or saved.
+    assert.equal(isDefaultPlacementWindowTitle('Preferences'), true);
+    assert.equal(shouldHoldWindowUntilRestored('Preferences', true), false);
+    assert.equal(shouldHoldWindowUntilRestored('Preferences', false), false);
+});
+
+test('only the exact Preferences title identifies the Preferences window', () => {
+    assert.equal(isPreferencesWindowTitle('Preferences'), true);
+    assert.equal(isPreferencesWindowTitle('Sticky Notes'), false);
+    assert.equal(isPreferencesWindowTitle('Sticky Note'), false);
+    assert.equal(isPreferencesWindowTitle('Shopping list'), false);
+    assert.equal(isPreferencesWindowTitle(null), false);
+    assert.equal(isPreferencesWindowTitle(undefined), false);
+    assert.equal(isPreferencesWindowTitle(''), false);
+    assert.equal(isPreferencesWindowTitle('preferences'), false);
+    assert.equal(isPreferencesWindowTitle('Preferences '), false);
+    assert.equal(isPreferencesWindowTitle('Preferences…'), false);
 });
 
 test('note titles are not mistaken for default-placement windows', () => {
@@ -435,23 +459,101 @@ test('arrange: equal-area grids break ties toward the balanced block', () => {
     ]);
 });
 
-test('arrange: tightest packing wins over row/column strips (live 5-note case)', () => {
-    // Sizes from the live session. Optimum bounding area over all
-    // skyline placements (verified exhaustively offline) is
-    // 471x717 at gap 1: the two wide notes stack on the left, the
-    // three narrow notes stack on the right — no leftover notches
-    // beside tall notes, no single-row/column strips.
+test('arrange: rows stretch notes to the row height (live 5-note case)', () => {
+    // Sizes from the live session at gap 1. The winning grid is 3+2:
+    // the first row's short notes stretch from 137px to the row height
+    // (290px, the tallest note in the row) so their bottoms align with
+    // the tall note's and the second row sits exactly 1px below them —
+    // no notch of desktop under the short notes, and no space between
+    // any neighbouring notes beyond the gap.
     const wa = rect(2560, 701, 2560, 1384);
     const res = computeArrangeLayout(
         [size(206, 137), size(206, 137), size(206, 290), size(264, 358), size(264, 358)],
         wa, 1);
     assert.deepEqual(res, [
-        rect(3870, 1326, 206, 137),
-        rect(3870, 1464, 206, 137),
-        rect(3870, 1035, 206, 290),
-        rect(3605, 1035, 264, 358),
-        rect(3605, 1394, 264, 358),
+        rect(3530, 1069, 206, 290),
+        rect(3530 + 207, 1069, 206, 290),
+        rect(3530 + 414, 1069, 206, 290),
+        rect(3530, 1360, 264, 358),
+        rect(3530 + 265, 1360, 264, 358),
     ]);
+    // Widths are never stretched (wrapping stays as measured) and the
+    // row gap is exactly the configured gap everywhere.
+    assert.equal(res[1].x - (res[0].x + res[0].width), 1);
+    assert.equal(res[2].x - (res[1].x + res[1].width), 1);
+    assert.equal(res[4].x - (res[3].x + res[3].width), 1);
+    assert.equal(res[3].y - (res[0].y + res[0].height), 1);
+    assert.equal(res[4].y - (res[2].y + res[2].height), 1);
+});
+
+test('arrange: regression — short note leaves no space above the note below (screenshot case)', () => {
+    // Live payload from the bug report: a 206x290 note beside a
+    // 264x358 note, with a second 264x358 note below. The old
+    // free-form packing put the lower note 73px (358-290+gap 5) below
+    // the short note — the tall neighbour forced it down, leaving a
+    // visible strip of desktop between them — because the lower note
+    // is wider than the short one and overlaps the tall neighbour.
+    // Stretching the short note to its row height (358) closes that
+    // strip: every pair of neighbours is now separated by exactly
+    // the 5px snap gap, and widths stay at their natural sizes.
+    const wa = rect(2560, 701, 2560, 1384);
+    const res = computeArrangeLayout(
+        [size(206, 290), size(264, 358), size(264, 358)], wa, 5);
+    assert.deepEqual(res, [
+        rect(3603, 1033, 206, 358),
+        rect(3814, 1033, 264, 358),
+        rect(3603, 1396, 264, 358),
+    ]);
+    assert.equal(res[1].x - (res[0].x + res[0].width), 5);
+    assert.equal(res[2].y - (res[0].y + res[0].height), 5);
+    assert.equal(res[2].y - (res[1].y + res[1].height), 5);
+});
+
+test('arrange: no space between notes beyond the gap in any fitting scenario', () => {
+    // Group the result into rows by shared top edge: within a row,
+    // neighbours are separated by exactly `gap` and share a bottom
+    // edge (height stretch); consecutive rows are separated by
+    // exactly `gap`. Notes are never narrower/shorter than natural
+    // (only stretched taller) unless the whole grid had to shrink to
+    // fit, which the shrink scenarios cover separately below.
+    const scenarios = [
+        {sizes: [size(206, 290), size(264, 358), size(264, 358)], wa: rect(2560, 701, 2560, 1384), gap: 5},
+        {sizes: [size(206, 137), size(206, 137), size(206, 290), size(264, 358), size(264, 358)], wa: rect(2560, 701, 2560, 1384), gap: 1},
+        {sizes: [size(320, 240), size(180, 420), size(500, 200), size(210, 210), size(260, 300)], wa: WA, gap: 8},
+        {sizes: Array.from({length: 9}, () => size(300, 300)), wa: WA, gap: 12},
+        {sizes: [size(200, 120), size(300, 150), size(180, 400), size(420, 160)], wa: WA, gap: 0},
+        {sizes: [size(150, 500), size(150, 500), size(700, 180)], wa: WA, gap: 6},
+    ];
+    for (const {sizes, wa, gap} of scenarios) {
+        const res = computeArrangeLayout(sizes, wa, gap);
+        assert.equal(res.length, sizes.length);
+        res.forEach((r, i) => {
+            assert.ok(inside(r, wa), `inside work area: ${JSON.stringify(r)}`);
+            assert.equal(r.width, sizes[i].width, 'widths stay natural');
+            assert.ok(r.height >= sizes[i].height, 'never shorter than natural');
+        });
+        const rows = new Map();
+        for (const r of res) {
+            if (!rows.has(r.y))
+                rows.set(r.y, []);
+            rows.get(r.y).push(r);
+        }
+        const rowTops = [...rows.keys()].sort((a, b) => a - b);
+        rowTops.forEach((top, rowIdx) => {
+            const row = rows.get(top).sort((a, b) => a.x - b.x);
+            const bottom = top + row[0].height;
+            for (const r of row)
+                assert.equal(r.y + r.height, bottom, 'row bottoms align (stretched)');
+            for (let i = 1; i < row.length; i++)
+                assert.equal(row[i].x - (row[i - 1].x + row[i - 1].width), gap,
+                    'same-row neighbours separated by exactly the gap');
+            if (rowIdx > 0) {
+                const prev = rows.get(rowTops[rowIdx - 1]);
+                assert.equal(top - (rowTops[rowIdx - 1] + prev[0].height), gap,
+                    'rows separated by exactly the gap');
+            }
+        });
+    }
 });
 
 test('arrange: two notes fall back to the strip matching the screen shape', () => {

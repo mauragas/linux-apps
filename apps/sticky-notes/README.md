@@ -159,15 +159,22 @@ The note menu and the All Notes menu both have an **Arrange All Notes**
 item (under Preferences). It gathers every currently open note (closed
 notes stay closed) packed tightly together centred on the primary
 monitor, with the Preferences → Snap Gap spacing between notes.
-Notes are kept as small as their text allows, then fitted together
-with a rectangle-packing search (skyline placement over several
-orderings and block widths): the packing whose bounding box
-occupies the least area wins — among packings that use both axes,
-so notes spread sideways and up/down as their sizes best fit
-together instead of collapsing into a single row or column, with no
-leftover notches beside taller neighbours. Each note is first sized to the smallest
+Notes are fitted into a grid centred on the monitor: every column
+count is tried and the fitting grid whose bounding box occupies the
+least area wins — among grids that use both axes, so notes spread
+sideways and up/down as their sizes best fit together instead of
+collapsing into a single row or column. Each note keeps its natural
+width, but is stretched vertically to its row's height (the tallest
+note in that row), so every row has a straight bottom edge and the
+next row touches it: there is no space between notes beyond the Snap
+Gap — a short note beside a tall one no longer leaves a notch of
+desktop showing under it (a free-form packing cannot promise that
+when the note below is wider than the short one). Each note is first
+sized to the smallest
 window that shows its full text without scrolling (short notes shrink
-to their longest line; long lines wrap at your default note width).
+to their longest line; long lines wrap at your default note width);
+the row stretch only ever makes a short note taller than that minimum,
+never narrower, so its text layout does not change.
 Notes always stay inside the screen: if the natural sizes do not all
 fit, they are scaled down uniformly (down to a 120px minimum) until
 the grid fits, so a very long note may scroll again rather than spill

@@ -62,12 +62,32 @@ export function rectsMatch(a, b, tolerance = 1) {
 //   at the default placement loses nothing; as soon as a note has
 //   content its title becomes content-derived and it participates
 //   in save/restore normally.
+//
+// - "Preferences": the app's preferences window (see preferences.ts).
+//   It is not a note at all, but since it became an independent
+//   (non-transient, NORMAL) application window it matches the
+//   extension's wm-class tracking like a note — and was held hidden
+//   until "restored", moved to its saved rect, then faded in, i.e.
+//   it visibly blinked (flash at the default placement, hide, fade
+//   in) on every open, and its rect was saved under this title. As
+//   a modal transient-for window it was a DIALOG and never tracked.
+//   Preferences keeps the compositor's default placement like the
+//   all-notes window; the extension additionally refuses to track
+//   it at all (see isPreferencesWindowTitle in extension.js).
 export const ALL_NOTES_WINDOW_TITLE = 'Sticky Notes';
 export const EMPTY_NOTE_WINDOW_TITLE = 'Sticky Note';
+export const PREFERENCES_WINDOW_TITLE = 'Preferences';
 
 export function isDefaultPlacementWindowTitle(title) {
     return title === ALL_NOTES_WINDOW_TITLE
-        || title === EMPTY_NOTE_WINDOW_TITLE;
+        || title === EMPTY_NOTE_WINDOW_TITLE
+        || title === PREFERENCES_WINDOW_TITLE;
+}
+
+// Whether a window is the Preferences window: not a note, so the
+// extension must not track, hold, restore, save, snap or arrange it.
+export function isPreferencesWindowTitle(title) {
+    return title === PREFERENCES_WINDOW_TITLE;
 }
 
 // Whether a freshly created note window should be kept hidden until
@@ -77,7 +97,8 @@ export function isDefaultPlacementWindowTitle(title) {
 //
 // - No title yet: hold. The title identifies the saved entry, and it
 //   can arrive after window creation; decide again when it does.
-// - Default-placement titles (all-notes, empty notes): never hold.
+// - Default-placement titles (all-notes, empty notes, Preferences):
+//   never hold.
 //   They keep the default placement by design, so showing them at
 //   once is correct.
 // - A saved position exists for the title: hold, restore hidden,
@@ -430,25 +451,29 @@ export function computeSnap(rect, options = {}) {
 //
 // Pure layout engine behind "Arrange All Notes": given each open note's
 // natural (fit-text) size, the primary monitor's work area, and the snap
-// gap, pack the notes together as tightly as possible centred in the
-// work area. This is a small rectangle-packing search: skyline
-// bottom-left placement (notes drop into the lowest available notch
-// beside/under taller neighbours, like Tetris gravity) is tried over
-// several orderings (input order, largest-area/height/width first),
-// two gravity modes, and every candidate block width (subset sums of
-// note widths for small n), and the fitting packing whose bounding
-// box occupies the least area wins — but among packings that use BOTH
-// axes (wider than the widest note and taller than the tallest), so
-// notes fit together in both directions instead of collapsing into a
-// single row or column. Only when no both-axes packing fits
-// (including the two-note case, where every packing is a strip) does
-// a strip win, chosen by aspect closest to the work area. Notes keep
-// their natural size whenever some packing fits; otherwise every
-// note is scaled down uniformly (never below ARRANGE_MIN_PX) until it
-// fits — on-screen always wins over no-scroll. If even minimum-size
-// notes cannot all fit, the packing is clamped into the work area
-// (overlap tolerated) rather than spilling off-screen. Returns [] on
-// invalid input; never returns NaN geometry.
+// gap, produce one rect per note forming a single grid block centred in
+// the work area. Every column count is tried and the fitting grid whose
+// bounding box occupies the least area wins — but among grids that use
+// BOTH axes (more than one column and more than one row), so notes
+// spread sideways and up/down as their sizes best fit together instead
+// of collapsing into a single wide row or a single tall column. Only
+// when no both-axes grid fits (including the two-note case, where every
+// grid is a strip) does a strip win, chosen by aspect closest to the
+// work area. Notes keep their natural width whenever some grid fits,
+// and never shrink below natural height: instead every note is
+// stretched vertically to its row's height (the tallest natural height
+// in that row), so each row's bottom edge is straight and the next row
+// sits exactly `gap` below it. Together with the exact `gap` between
+// same-row neighbours, that guarantees there is no space between notes
+// beyond the configured snap gap — a short note beside a tall one no
+// longer leaves a notch of desktop showing under it, which a free-form
+// rectangle packing cannot promise when the note below is wider than
+// the short one. Otherwise (when the natural sizes do not fit) every
+// note is scaled down uniformly (never below ARRANGE_MIN_PX) until the
+// grid fits — on-screen always wins over no-scroll. If even
+// minimum-size notes cannot all fit, the grid is clamped into the work
+// area (overlap tolerated) rather than spilling off-screen. Returns []
+// on invalid input; never returns NaN geometry.
 export const ARRANGE_MIN_PX = 120;
 
 // Keep in sync with the default-note-width/height range minimum in
@@ -478,215 +503,137 @@ export function computeArrangeLayout(sizes, workArea, gap = 0) {
         height: clampArrangeSize(s.height * scale, workArea.height),
     }));
 
-    // Skyline pack for one ordering at one maximum block width: each
-    // note, in order, drops to the lowest feasible position (fewest
-    // gaps under taller neighbours) at a candidate x derived from
-    // placed notes' edges; mode 'left' instead prefers the leftmost
-    // feasible position. Placements are returned indexed by input
-    // position. Null when a note fits nowhere within maxW.
-    function skylinePack(list, order, maxW, mode) {
-        const placements = new Array(list.length);
-        const placed = [];
-        for (const idx of order) {
-            const s = list[idx];
-            const candidates = new Set([0]);
-            for (const p of placed) {
-                candidates.add(p.x);
-                candidates.add(p.x + p.width + g);
-                candidates.add(p.x + p.width + g - s.width);
-                candidates.add(p.x - s.width - g);
+    // Grid metrics for a candidate column count at the given size list.
+    function layoutFor(list, cols) {
+        let totalW = 0;
+        let totalH = 0;
+        let rowW = 0;
+        let rowH = 0;
+        for (let i = 0; i < list.length; i++) {
+            if (i > 0 && i % cols === 0) {
+                totalW = Math.max(totalW, rowW);
+                totalH += rowH + (totalH > 0 ? g : 0);
+                rowW = 0;
+                rowH = 0;
             }
-            let best = null;
-            for (const x of candidates) {
-                if (x < 0 || x + s.width > maxW)
-                    continue;
-                let y = 0;
-                for (const p of placed) {
-                    if (x < p.x + p.width + g && p.x < x + s.width + g)
-                        y = Math.max(y, p.y + p.height + g);
-                }
-                const better = !best
-                    || (mode === 'left'
-                        ? (x < best.x || (x === best.x && y < best.y))
-                        : (y < best.y || (y === best.y && x < best.x)));
-                if (better)
-                    best = {x, y, width: s.width, height: s.height};
-            }
-            if (!best)
-                return null;
-            placed.push(best);
-            placements[idx] = best;
+            if (i > 0 && i % cols !== 0)
+                rowW += g;
+            rowW += list[i].width;
+            rowH = Math.max(rowH, list[i].height);
         }
+        totalW = Math.max(totalW, rowW);
+        totalH += rowH + ((list.length > cols && totalH > 0) ? g : 0);
         return {
-            placements,
-            totalW: Math.max(...placed.map(p => p.x + p.width), 0),
-            totalH: Math.max(...placed.map(p => p.y + p.height), 0),
+            cols,
+            totalW,
+            totalH,
+            fits: totalW <= workArea.width && totalH <= workArea.height,
         };
     }
 
-    // Candidate block widths: every subset sum of note widths (+gaps)
-    // for small n (optimal right edges are such sums); for larger n,
-    // prefix sums of widest/narrowest-first widths plus the work
-    // area width, which covers the practical shapes.
-    function candidateWidths(list) {
-        const widths = new Set([workArea.width]);
-        const add = w => {
-            if (w > 0 && w <= workArea.width)
-                widths.add(w);
-        };
-        list.forEach(s => add(s.width));
-        if (list.length <= 9) {
-            for (let mask = 1; mask < (1 << list.length); mask++) {
-                let w = 0;
-                let c = 0;
-                list.forEach((s, i) => {
-                    if (mask & (1 << i)) {
-                        w += s.width;
-                        c++;
-                    }
-                });
-                add(w + g * (c - 1));
-            }
-        } else {
-            for (const sorted of [
-                [...list].sort((a, b) => b.width - a.width),
-                [...list].sort((a, b) => a.width - b.width),
-            ]) {
-                let w = 0;
-                sorted.forEach((s, i) => {
-                    w += s.width + (i > 0 ? g : 0);
-                    add(w);
-                });
-            }
-        }
-        return [...widths].sort((a, b) => a - b);
-    }
-
-    // Best packing for a size list: skyline packs over several
-    // orderings, both gravity modes, and all candidate widths.
-    // Preferred pool: packings using both axes (wider than the widest
-    // note and taller than the tallest) — least bounding-box area
-    // wins, ties toward the block aspect closest to the work area.
-    // If no both-axes packing fits, fall back to all fitting packings
-    // (strips included) ranked by aspect closeness, then area — for
-    // two notes that picks a row on a wide screen and a column on a
-    // portrait one. Null when nothing fits the work area.
-    function packOrderings(list) {
-        const identity = list.map((_, i) => i);
-        const by = key => [...identity].sort((a, b) => key(b) - key(a) || a - b);
-        const orderings = [];
-        const seenOrders = new Set();
-        for (const order of [
-            identity,
-            by(i => list[i].width * list[i].height),
-            by(i => list[i].height),
-            by(i => list[i].width),
-        ]) {
-            const key = order.join(',');
-            if (!seenOrders.has(key)) {
-                seenOrders.add(key);
-                orderings.push(order);
-            }
-        }
-        return orderings;
-    }
-
-    // Cheap feasibility probe for the shrink binary search: does any
-    // ordering/mode pack the list within the work area at full width?
-    // (Full packSearch per iteration would be wasteful; the widest
-    // block essentially minimises height, and the final chosen scale
-    // is re-packed with packSearch anyway.)
-    function anyPackFits(list) {
-        for (const order of packOrderings(list)) {
-            for (const mode of ['bottom', 'left']) {
-                const pack = skylinePack(list, order, workArea.width, mode);
-                if (pack && pack.totalH <= workArea.height)
-                    return true;
-            }
-        }
-        return false;
-    }
-
-    function packSearch(list) {
-        const orderings = packOrderings(list);
-        const maxNoteW = Math.max(...list.map(s => s.width));
-        const maxNoteH = Math.max(...list.map(s => s.height));
+    // Best fitting column count for a size list. Preferred pool: grids
+    // using both axes (1 < cols < n) — least bounding-box area wins
+    // (least wasted space: short notes beside tall ones waste a row's
+    // height, wide rows waste width), ties toward the block aspect
+    // closest to the work area's, then fewer rows. If no both-axes grid
+    // fits, fall back to all fitting grids (strips included) ranked by
+    // aspect closeness, then area — for two notes that picks a row on a
+    // wide screen and a column on a portrait one. Null when nothing
+    // fits.
+    function bestFit(list) {
         const workAreaAspect = workArea.width / workArea.height;
         const fits = [];
-        for (const maxW of candidateWidths(list)) {
-            for (const order of orderings) {
-                for (const mode of ['bottom', 'left']) {
-                    const pack = skylinePack(list, order, maxW, mode);
-                    if (!pack)
-                        continue;
-                    if (pack.totalW > workArea.width || pack.totalH > workArea.height)
-                        continue;
-                    fits.push({
-                        ...pack,
-                        area: pack.totalW * pack.totalH,
-                        aspectDistance: Math.abs(
-                            Math.log((pack.totalW / pack.totalH) / workAreaAspect)),
-                        bothAxes: pack.totalW > maxNoteW && pack.totalH > maxNoteH,
-                    });
-                }
-            }
+        for (let cols = 1; cols <= list.length; cols++) {
+            const lay = layoutFor(list, cols);
+            if (!lay.fits)
+                continue;
+            fits.push({
+                ...lay,
+                rows: Math.ceil(list.length / cols),
+                area: lay.totalW * lay.totalH,
+                aspectDistance: Math.abs(
+                    Math.log((lay.totalW / lay.totalH) / workAreaAspect)),
+            });
         }
         if (fits.length === 0)
             return null;
-        const bothAxes = fits.filter(f => f.bothAxes);
+        const bothAxes = fits.filter(f => f.cols > 1 && f.cols < list.length);
         const byArea = (a, b) => a.area - b.area
             || a.aspectDistance - b.aspectDistance
-            || a.totalH - b.totalH
-            || a.totalW - b.totalW;
+            || a.rows - b.rows
+            || b.cols - a.cols;
         const byAspect = (a, b) => a.aspectDistance - b.aspectDistance
             || a.area - b.area
-            || a.totalH - b.totalH
-            || a.totalW - b.totalW;
+            || a.rows - b.rows
+            || b.cols - a.cols;
         return (bothAxes.length > 0 ? bothAxes.sort(byArea) : fits.sort(byAspect))[0];
     }
 
     let list = naturals;
-    let chosen = packSearch(list);
+    let chosen = bestFit(list);
 
     if (!chosen) {
-        // Uniform shrink: binary-search the largest scale whose packing fits.
+        // Uniform shrink: binary-search the largest scale whose grid fits.
         let lo = 0;
         let hi = 1;
         let bestList = null;
-        for (let iter = 0; iter < 16; iter++) {
+        let bestLayout = null;
+        for (let iter = 0; iter < 24; iter++) {
             const mid = (lo + hi) / 2;
             const scaled = scaledAt(mid);
-            if (anyPackFits(scaled)) {
+            const fit = bestFit(scaled);
+            if (fit) {
                 bestList = scaled;
+                bestLayout = fit;
                 lo = mid;
             } else {
                 hi = mid;
             }
         }
-        if (bestList) {
+        if (bestLayout) {
             list = bestList;
-            chosen = packSearch(list) ?? skylinePack(list, list.map((_, i) => i), workArea.width, 'bottom');
+            chosen = bestLayout;
         } else {
-            // Terminal fallback: minimum sizes packed at full work-area
-            // width; placement clamps every rect inside (overlap
-            // allowed, off-screen never).
+            // Terminal fallback: minimum sizes, as many columns as the
+            // work area admits; placement clamps every rect inside
+            // (overlap allowed, off-screen never).
             list = naturals.map(() => ({
                 width: clampArrangeSize(ARRANGE_MIN_PX, workArea.width),
                 height: clampArrangeSize(ARRANGE_MIN_PX, workArea.height),
             }));
-            chosen = skylinePack(list, list.map((_, i) => i), workArea.width, 'bottom');
+            const cols = Math.max(1,
+                Math.floor((workArea.width + g) / (list[0].width + g)));
+            chosen = {...layoutFor(list, cols), rows: Math.ceil(list.length / cols)};
         }
     }
 
+    const cols = chosen.cols;
     const originX = workArea.x + Math.max(0, Math.round((workArea.width - chosen.totalW) / 2));
     const originY = workArea.y + Math.max(0, Math.round((workArea.height - chosen.totalH) / 2));
 
-    // Clamp fully inside the work area (no-op when the packing fits;
-    // only the terminal fallback actually needs it).
-    return chosen.placements.map(p => ({
-        x: Math.min(Math.max(originX + p.x, workArea.x), workArea.x + workArea.width - p.width),
-        y: Math.min(Math.max(originY + p.y, workArea.y), workArea.y + workArea.height - p.height),
-        width: p.width,
-        height: p.height,
-    }));
+    // Place row by row. Every note keeps its (possibly scaled) natural
+    // width but is stretched vertically to its row's height, so all
+    // bottoms in a row align and the next row sits exactly `gap` below
+    // them: neighbours touch (separated only by `gap`) instead of
+    // leaving the space under a short note exposed between rows.
+    const rects = [];
+    let y = originY;
+    for (let rowStart = 0; rowStart < list.length; rowStart += cols) {
+        const row = list.slice(rowStart, rowStart + cols);
+        const rowH = Math.max(...row.map(s => s.height));
+        let x = originX;
+        for (const s of row) {
+            // Clamp fully inside the work area (no-op when the grid fits;
+            // only the terminal fallback actually needs it).
+            rects.push({
+                x: Math.min(Math.max(x, workArea.x), workArea.x + workArea.width - s.width),
+                y: Math.min(Math.max(y, workArea.y), workArea.y + workArea.height - rowH),
+                width: s.width,
+                height: rowH,
+            });
+            x += s.width + g;
+        }
+        y += rowH + g;
+    }
+    return rects;
 }

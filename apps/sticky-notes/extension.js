@@ -12,6 +12,7 @@ import {
     computeRelative,
     computeSnap,
     isDefaultPlacementWindowTitle,
+    isPreferencesWindowTitle,
     rectFromRelative,
     rectsMatch,
     resolveMonitorIndex,
@@ -254,6 +255,7 @@ export default class StickyNotesExtension extends Extension {
         return global.get_window_actors()
             .map(a => a.meta_window)
             .filter(w => w && this._isStickyNote(w)
+                && !isPreferencesWindowTitle(w.get_title())
                 && !w.minimized
                 && w.get_window_type() === Meta.WindowType.NORMAL);
     }
@@ -509,11 +511,39 @@ export default class StickyNotesExtension extends Extension {
         actor.restore_easing_state();
     }
 
+    // Stop tracking a window entirely (reveal it first if it is
+    // still held hidden): used when a window tracked while its
+    // title was still unknown turns out not to be a note (see the
+    // Preferences branch in _onHeldTitleChanged).
+    _untrackWindow(window) {
+        if (this._heldHiddenWindows?.has(window))
+            this._revealWindow(window, false);
+        const signals = this._trackedWindows?.get(window);
+        if (signals)
+            this._disconnectWindow(window, signals);
+        this._trackedWindows?.delete(window);
+        this._restoreGraceUntil?.delete(window);
+        const title = window.get_title();
+        if (title)
+            this._restoredTitles?.delete(title);
+        if (this._snapDrag?.window === window)
+            this._teardownSnapDrag();
+    }
+
     // The title (and with it, the saved entry) may only arrive after
     // creation. Once it is known that no restore is needed, show the
     // window at its default placement right away; if a restore is
     // needed, stay hidden, join the reveal barrier, and move now.
     _onHeldTitleChanged(window) {
+        // The window was tracked while titleless; now that its title
+        // is known to be the Preferences window (not a note), stop
+        // tracking it instead of holding/restoring it — holding it
+        // hid the window after its first paint and faded it back
+        // in, i.e. the open blinked. Reveal without a fade.
+        if (isPreferencesWindowTitle(window.get_title())) {
+            this._untrackWindow(window);
+            return;
+        }
         if (!this._heldHiddenWindows?.has(window))
             return;
         if (!this._shouldHoldWindow(window)) {
@@ -599,6 +629,18 @@ export default class StickyNotesExtension extends Extension {
         if (window.get_window_type() !== Meta.WindowType.NORMAL)
             return;
         this._removeWmClassWatcher(window);
+
+        // The Preferences window is an app window, not a note.
+        // Tracking it held it hidden until "restored" to its saved
+        // rect and then faded it in, so opening Preferences visibly
+        // blinked (flash, hide, fade-in). Leave it at the
+        // compositor's default placement. (A Preferences window
+        // whose title had not arrived yet is untracked when the
+        // title lands — see _onHeldTitleChanged.)
+        if (isPreferencesWindowTitle(window.get_title())) {
+            this._log('ignoring preferences window (not a note)');
+            return;
+        }
 
         this._log(`tracking window: "${window.get_title() || '(no title yet)'}"`);
         this._beginRestoreGrace(window);
@@ -768,7 +810,7 @@ export default class StickyNotesExtension extends Extension {
         if (!title)
             return;
         // Never persist a position for default-placement windows
-        // (all-notes, empty notes, and the same-titled
+        // (all-notes, empty notes, Preferences, and the same-titled
         // client-leader/popover windows): nothing restores them,
         // and a transient window closing after its restore grace
         // would otherwise overwrite the shared title's entry with
@@ -1067,8 +1109,12 @@ export default class StickyNotesExtension extends Extension {
     // each window's minimum size, which can exceed the size the app
     // measured (its headerbar buttons alone forced 206px where 144px
     // was requested) — laying out at the requested size then overlaps
-    // neighbours. If any window actually grew, re-layout with the
-    // learned sizes so the final placement never overlaps.
+    // neighbours. If any window actually grew past the laid-out rect,
+    // re-layout with the learned sizes so the final placement never
+    // overlaps. Growth is judged against the laid-out rect, not the
+    // natural size: the layout stretches short notes to their row
+    // height, and that deliberate stretch must not be relearned as a
+    // new natural height (it would feed back into the next layout).
     _arrangePass(matched, effective, workArea, requestId, attempt) {
         const rects = computeArrangeLayout(
             effective, workArea, this._snapSettings.gap);
@@ -1113,11 +1159,14 @@ export default class StickyNotesExtension extends Extension {
                 const eff = {...effective[i]};
                 try {
                     const actual = m.window.get_frame_rect();
-                    if (actual.width > eff.width) {
+                    // rects[i] is what this pass asked Mutter for (row
+                    // stretch included); only growth past it is enforced
+                    // minimum size to relearn, at the natural size.
+                    if (actual.width > rects[i].width) {
                         eff.width = actual.width;
                         grew = true;
                     }
-                    if (actual.height > eff.height) {
+                    if (actual.height > rects[i].height) {
                         eff.height = actual.height;
                         grew = true;
                     }
@@ -1171,6 +1220,9 @@ export default class StickyNotesExtension extends Extension {
             return false;
         // The all-notes list window is not a note: never snap it or to it.
         if (window.get_title() === ALL_NOTES_WINDOW_TITLE)
+            return false;
+        // Nor is the Preferences window (untracked, but be explicit).
+        if (isPreferencesWindowTitle(window.get_title()))
             return false;
         if (window.get_maximized?.())
             return false;

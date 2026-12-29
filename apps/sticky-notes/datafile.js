@@ -33,8 +33,8 @@ const isPlainObject = v =>
 /**
  * Keep only well-formed position entries (same rules the extension has
  * always applied to its state file): finite rects, and no entries for
- * default-placement windows (all-notes / empty notes), which are never
- * restored or re-saved. Non-object input yields {}.
+ * default-placement windows (all-notes / empty notes / Preferences),
+ * which are never restored or re-saved. Non-object input yields {}.
  */
 export function sanitizePositions(value) {
     if (!isPlainObject(value))

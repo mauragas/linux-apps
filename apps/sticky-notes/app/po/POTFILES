@@ -7,6 +7,7 @@ data/ui/notes.ui
 data/ui/theme-selector.ui
 data/ui/window.ui
 src/application.ts
+src/preferences.ts
 src/styleselector.ts
 src/util.ts
 src/view.ts

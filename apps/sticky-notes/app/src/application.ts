@@ -14,6 +14,7 @@ import {
   save_notes,
 } from "./store.js";
 import { Window } from "./window.js";
+import { show_preferences_window } from "./preferences.js";
 
 export class Application extends Adw.Application {
   private window: StickyNotes | null = null;
@@ -194,6 +195,7 @@ export class Application extends Adw.Application {
 
     add_action("quit", () => this.quit());
     add_action("about", () => this.show_about());
+    add_action("preferences", () => this.show_preferences());
     add_action("new-note", () => this.new_note());
     add_action("cycle", () => this.cycle_linear());
     add_action("cycle-reverse", () => this.cycle_reverse());
@@ -236,6 +238,7 @@ export class Application extends Adw.Application {
 
     for (const [action_name, accel] of [
       ["app.quit", "<Primary>q"],
+      ["app.preferences", "<Primary>comma"],
       ["app.new-note", "<Primary>n"],
       ["app.all-notes", "<Primary>h"],
       ["app.save", "<Primary>s"],
@@ -315,6 +318,10 @@ export class Application extends Adw.Application {
 
   cycle_reverse() {
     return this.cycle(true);
+  }
+
+  show_preferences() {
+    show_preferences_window(this);
   }
 
   show_about() {

@@ -135,6 +135,10 @@
     </section>
     <section>
       <item>
+        <attribute name="label" translatable="yes">Preferences</attribute>
+        <attribute name="action">app.preferences</attribute>
+      </item>
+      <item>
         <attribute name="label" translatable="yes">All Notes</attribute>
         <attribute name="action">app.all-notes</attribute>
       </item>

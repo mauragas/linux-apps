@@ -5,6 +5,7 @@
     <file>card.js</file>
     <file>main.js</file>
     <file>notes.js</file>
+    <file>preferences.js</file>
     <file>styleselector.js</file>
     <file>store.js</file>
     <file>themeselector.js</file>

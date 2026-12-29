@@ -43,5 +43,10 @@
 			<summary>Show all notes</summary>
 			<description>Whether to show the all notes window or note</description>
 		</key>
+		<key name="start-on-boot" type="b">
+			<default>false</default>
+			<summary>Start on boot</summary>
+			<description>Whether Sticky Notes starts automatically at login. The XDG autostart entry in ~/.config/autostart is authoritative; this setting mirrors the last state seen in Preferences</description>
+		</key>
 	</schema>
 </schemalist>

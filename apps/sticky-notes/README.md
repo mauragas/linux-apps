@@ -153,12 +153,15 @@ extension the Preferences → Arrangement rows have no effect.
 
 The note menu and the All Notes menu both have an **Arrange All Notes**
 item (under Preferences). It gathers every currently open note (closed
-notes stay closed) into a single grid centred on the primary monitor,
-in the order the notes were last modified, with the Preferences → Snap
-Gap spacing between tiles. Every column count is tried and the grid
-whose bounding box occupies the least area wins — among grids that
-use both axes, so notes spread sideways and up/down as their sizes
-best fit together instead of collapsing into a single row or column. Each note is first sized to the smallest
+notes stay closed) packed tightly together centred on the primary
+monitor, with the Preferences → Snap Gap spacing between notes.
+Notes are kept as small as their text allows, then fitted together
+with a rectangle-packing search (skyline placement over several
+orderings and block widths): the packing whose bounding box
+occupies the least area wins — among packings that use both axes,
+so notes spread sideways and up/down as their sizes best fit
+together instead of collapsing into a single row or column, with no
+leftover notches beside taller neighbours. Each note is first sized to the smallest
 window that shows its full text without scrolling (short notes shrink
 to their longest line; long lines wrap at your default note width).
 Notes always stay inside the screen: if the natural sizes do not all

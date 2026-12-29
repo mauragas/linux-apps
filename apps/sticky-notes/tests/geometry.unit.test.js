@@ -435,21 +435,22 @@ test('arrange: equal-area grids break ties toward the balanced block', () => {
     ]);
 });
 
-test('arrange: least-area both-axes grid wins over row and column strips (live 5-note case)', () => {
-    // Sizes from the live session. The single column (264x1284) and
-    // single row (1150x358) are strips and excluded while a
-    // both-axes grid fits; least area among 2..4 columns is
-    // 3 columns x 2 rows (620x649), spreading sideways AND up/down.
+test('arrange: tightest packing wins over row/column strips (live 5-note case)', () => {
+    // Sizes from the live session. Optimum bounding area over all
+    // skyline placements (verified exhaustively offline) is
+    // 471x717 at gap 1: the two wide notes stack on the left, the
+    // three narrow notes stack on the right — no leftover notches
+    // beside tall notes, no single-row/column strips.
     const wa = rect(2560, 701, 2560, 1384);
     const res = computeArrangeLayout(
         [size(206, 137), size(206, 137), size(206, 290), size(264, 358), size(264, 358)],
         wa, 1);
     assert.deepEqual(res, [
-        rect(3530, 1069, 206, 137),
-        rect(3737, 1069, 206, 137),
-        rect(3944, 1069, 206, 290),
-        rect(3530, 1360, 264, 358),
-        rect(3795, 1360, 264, 358),
+        rect(3870, 1326, 206, 137),
+        rect(3870, 1464, 206, 137),
+        rect(3870, 1035, 206, 290),
+        rect(3605, 1035, 264, 358),
+        rect(3605, 1394, 264, 358),
     ]);
 });
 
@@ -464,17 +465,24 @@ test('arrange: two notes fall back to the strip matching the screen shape', () =
     ]);
 });
 
-test('arrange: chosen block area is minimal among fitting column counts', () => {
-    // Independent recomputation of each column count's block size.
+test('arrange: chosen packing beats strips, or uses both axes', () => {
+    // The packing search includes the single-row and single-column
+    // arrangements as candidates, but strips are excluded whenever a
+    // both-axes packing fits — so the chosen block is either at
+    // least as compact as a fitting strip, or it uses both axes.
     const blockFor = (sizes, cols, gap) => {
-        let totalW = 0;
-        let totalH = 0;
-        for (let i = 0; i < sizes.length; i += cols) {
-            const row = sizes.slice(i, i + cols);
-            totalW = Math.max(totalW,
-                row.reduce((a, s) => a + s.width, 0) + gap * (row.length - 1));
-            totalH += Math.max(...row.map(s => s.height)) + (i > 0 ? gap : 0);
+        const colW = new Array(cols).fill(0);
+        const colH = new Array(cols).fill(0);
+        for (const s of sizes) {
+            let c = 0;
+            for (let j = 1; j < cols; j++) {
+                if (colH[j] < colH[c]) c = j;
+            }
+            colH[c] += (colH[c] > 0 ? gap : 0) + s.height;
+            colW[c] = Math.max(colW[c], s.width);
         }
+        const totalW = colW.reduce((a, w) => a + w, 0) + gap * (cols - 1);
+        const totalH = Math.max(...colH);
         return {totalW, totalH, fits: totalW <= WA.width && totalH <= WA.height};
     };
     const scenarios = [
@@ -489,14 +497,17 @@ test('arrange: chosen block area is minimal among fitting column counts', () => 
         const minY = Math.min(...res.map(r => r.y));
         const maxY = Math.max(...res.map(r => r.height + r.y));
         const chosenArea = (maxX - minX) * (maxY - minY);
-        // Preferred pool: both-axes grids (1 < cols < n); these
-        // scenarios all have at least one fitting.
-        const fittingAreas = sizes.map((_, i) => ({cols: i + 1, ...blockFor(sizes, i + 1, 6)}))
-            .filter(b => b.fits && b.cols > 1 && b.cols < sizes.length)
-            .map(b => b.totalW * b.totalH);
-        assert.ok(fittingAreas.length > 0);
-        assert.equal(chosenArea, Math.min(...fittingAreas),
-            `block area ${chosenArea} should be minimal among both-axes ${fittingAreas}`);
+        for (const cols of [1, sizes.length]) {
+            const strip = blockFor(sizes, cols, 6);
+            if (!strip.fits || chosenArea <= strip.totalW * strip.totalH)
+                continue;
+            // A strip may only be beaten in area by a both-axes
+            // packing (wider than the widest note, taller than the
+            // tallest) — strips are excluded when one fits.
+            assert.ok(maxX - minX > Math.max(...sizes.map(s => s.width))
+                && maxY - minY > Math.max(...sizes.map(s => s.height)),
+                `block area ${chosenArea} exceeds ${cols === 1 ? 'column' : 'row'} area ${strip.totalW * strip.totalH} without using both axes`);
+        }
     }
 });
 

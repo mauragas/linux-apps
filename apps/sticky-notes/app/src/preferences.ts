@@ -7,7 +7,16 @@ import Pango from "gi://Pango";
 
 import type { Application } from "./application.js";
 import {
+  begin_data_file_switch,
+  data_file_blocked,
+  data_file_mode,
+  probe_data_file,
+  resolve_data_file_path,
+  save_notes,
+} from "./store.js";
+import {
   customizable_styles,
+  Note,
   parse_style_colors,
   settings,
   STYLE_COLOR_DEFAULTS,
@@ -513,6 +522,313 @@ export function show_preferences_window(application: Application) {
   group.add(row);
 
   page.add(group);
+
+  // -- Data file ------------------------------------------------------------
+  // One JSON file holding notes + settings + (via the extension) window
+  // positions. The path itself stays in the `data-file-path` GSettings key
+  // (the bootstrap pointer — see store.ts); everything else migrates into
+  // the file. Setting the path happens here; the app picks snapshots up at
+  // startup, so pointing at an existing file requires a restart.
+
+  const data_group = new Adw.PreferencesGroup({
+    title: _("Data"),
+    description: _(
+      "Store all notes, settings and window positions in a single file — handy for backups. After a reinstall, set the same path again to restore everything. Selecting a folder uses sticky-notes.json inside it.",
+    ),
+  });
+
+  const data_row = new Adw.ActionRow({
+    title: _("Data File"),
+  });
+
+  const update_data_status = () => {
+    if (data_file_blocked()) {
+      data_row.subtitle = _(
+        "The data file is unreadable — using built-in storage. Fix or replace the file, then restart.",
+      );
+    } else if (data_file_mode()) {
+      data_row.subtitle = _(
+        "All notes, settings and window positions are stored in this file.",
+      );
+    } else {
+      data_row.subtitle = _(
+        "Not using a data file — notes are kept in separate files.",
+      );
+    }
+  };
+
+  const current_data_path = () => {
+    try {
+      return settings.get_string("data-file-path").trim();
+    } catch {
+      return "";
+    }
+  };
+  // Folder selections resolve to `<folder>/sticky-notes.json` (store.ts);
+  // comparisons use the resolved form so typing the folder that already
+  // holds the active file does not count as a change.
+  const current_resolved_path = () =>
+    resolve_data_file_path(current_data_path());
+
+  const data_entry = new Gtk.Entry({
+    text: current_resolved_path(),
+    width_chars: 30,
+    placeholder_text: _("No file — built-in storage"),
+    tooltip_text: _(
+      "Path to the JSON data file, or a folder containing sticky-notes.json",
+    ),
+  });
+  data_row.add_suffix(data_entry);
+
+  const choose_button = new Gtk.MenuButton({
+    icon_name: "folder-open-symbolic",
+    tooltip_text: _("Choose Folder or File…"),
+    valign: Gtk.Align.CENTER,
+    css_classes: ["flat"],
+  });
+  data_row.add_suffix(choose_button);
+
+  const choose_popover = new Gtk.Popover();
+  const choose_box = new Gtk.Box({
+    orientation: Gtk.Orientation.VERTICAL,
+    spacing: 2,
+    margin_top: 6,
+    margin_bottom: 6,
+    margin_start: 6,
+    margin_end: 6,
+  });
+  const choose_folder_button = new Gtk.Button({
+    label: _("Choose Folder…"),
+    tooltip_text: _("Use sticky-notes.json in the selected folder"),
+    css_classes: ["flat"],
+  });
+  const choose_file_button = new Gtk.Button({
+    label: _("Choose Existing File…"),
+    tooltip_text: _("Pick a data file to restore from"),
+    css_classes: ["flat"],
+  });
+  choose_box.append(choose_folder_button);
+  choose_box.append(choose_file_button);
+  choose_popover.set_child(choose_box);
+  choose_button.set_popover(choose_popover);
+
+  const apply_button = new Gtk.Button({
+    label: _("Set"),
+    tooltip_text: _("Use this data file"),
+    valign: Gtk.Align.CENTER,
+    sensitive: false,
+    css_classes: ["flat"],
+  });
+  data_row.add_suffix(apply_button);
+
+  const clear_button = new Gtk.Button({
+    label: _("Clear"),
+    tooltip_text: _("Stop using the data file"),
+    valign: Gtk.Align.CENTER,
+    visible: data_file_mode(),
+    css_classes: ["flat"],
+  });
+  data_row.add_suffix(clear_button);
+
+  const refresh_data_row = () => {
+    update_data_status();
+    clear_button.visible = data_file_mode();
+    if (!data_entry.has_focus) data_entry.text = current_resolved_path();
+    apply_button.sensitive =
+      resolve_data_file_path(data_entry.text) !== current_resolved_path();
+  };
+
+  const show_data_dialog = (
+    title: string,
+    body: string,
+    confirm_label: string,
+    destructive: boolean,
+    on_confirm: () => void,
+  ) => {
+    const dialog = Adw.MessageDialog.new(prefs, title, body);
+    dialog.add_response("cancel", _("Cancel"));
+    dialog.add_response("confirm", confirm_label);
+    if (destructive) {
+      dialog.set_response_appearance("confirm", Adw.ResponseAppearance.DESTRUCTIVE);
+    }
+    dialog.set_default_response("cancel");
+    dialog.set_close_response("cancel");
+    dialog.connect("response", (_dialog, response) => {
+      if (response === "confirm") on_confirm();
+    });
+    dialog.present();
+  };
+
+  const restart_application = () => {
+    const bin = GLib.find_program_in_path(APP_ID);
+    if (!bin) {
+      const dialog = Adw.MessageDialog.new(
+        prefs,
+        _("Restart Required"),
+        _(
+          "Quit and relaunch Sticky Notes to finish restoring from the data file. Until then, changes are kept in the built-in storage only.",
+        ),
+      );
+      dialog.add_response("ok", _("OK"));
+      dialog.set_default_response("ok");
+      dialog.set_close_response("ok");
+      dialog.present();
+      return;
+    }
+    // Quit first (the replacement instance must not just forward to this
+    // one), then relaunch shortly after. The data-file switch is already
+    // suppressed in store.ts, so the shutdown save cannot clobber the
+    // restore source.
+    application.quit();
+    GLib.timeout_add(GLib.PRIORITY_DEFAULT, 700, () => {
+      try {
+        GLib.spawn_command_line_async(GLib.shell_quote(bin));
+      } catch (error) {
+        console.error(error);
+      }
+      return GLib.SOURCE_REMOVE;
+    });
+  };
+
+  const apply_data_path = (entered: string) => {
+    // A folder (typed or chosen) resolves to the default file inside it;
+    // from here on `target` is always the concrete file path, which is
+    // also what gets stored and shown in the dialogs below.
+    const target = resolve_data_file_path(entered);
+    if (target === current_resolved_path()) return;
+
+    if (!target) {
+      show_data_dialog(
+        _("Stop Using the Data File?"),
+        _(
+          "Notes and settings will be stored in the built-in locations again. The data file itself is left untouched, and changes made from now on will not be written to it.",
+        ),
+        _("Use Built-in Storage"),
+        true,
+        () => {
+          settings.set_string("data-file-path", "");
+          refresh_data_row();
+        },
+      );
+      return;
+    }
+
+    const probe = probe_data_file(target);
+    if (probe.exists && !probe.valid) {
+      const dialog = Adw.MessageDialog.new(
+        prefs,
+        _("Cannot Use This File"),
+        _(
+          "“%s” is not a valid Sticky Notes data file (%s). Nothing was changed.",
+        ).format(target, probe.error || _("invalid format")),
+      );
+      dialog.add_response("ok", _("OK"));
+      dialog.set_default_response("ok");
+      dialog.set_close_response("ok");
+      dialog.present();
+      return;
+    }
+
+    if (probe.exists) {
+      show_data_dialog(
+        _("Use This Data File?"),
+        _(
+          "%d notes are stored in “%s”. Restoring it replaces the notes and settings currently loaded (their copies in the old location are kept). Sticky Notes must restart to apply.",
+        ).format(probe.noteCount, target),
+        _("Restart Now"),
+        true,
+        () => {
+          begin_data_file_switch();
+          // Set the handshake before the path: the extension reacts to the
+          // path change by suppressing position saves while this is set,
+          // so its shutdown saves cannot overwrite the restore file's
+          // saved positions with the pre-restart layout. Cleared by the
+          // app at startup (store.ts load_data_file_settings).
+          settings.set_boolean("data-file-switch-pending", true);
+          settings.set_string("data-file-path", target);
+          restart_application();
+        },
+      );
+      return;
+    }
+
+    show_data_dialog(
+      _("Create Data File?"),
+      _(
+        "“%s” does not exist yet. It will be created with your current notes and settings; window positions are copied from the extension's current state.",
+      ).format(target),
+      _("Create"),
+      false,
+      () => {
+        settings.set_string("data-file-path", target);
+        // Seed immediately from the live notes (file mode is now active,
+        // so this writes the new file and keeps using it).
+        const notes: Note[] = [];
+        application.foreach_note((note) => notes.push(note));
+        save_notes(notes);
+        refresh_data_row();
+      },
+    );
+  };
+
+  data_entry.connect("changed", () => {
+    apply_button.sensitive =
+      resolve_data_file_path(data_entry.text) !== current_resolved_path();
+  });
+  data_entry.connect("activate", () => apply_data_path(data_entry.text));
+  apply_button.connect("clicked", () => apply_data_path(data_entry.text));
+  clear_button.connect("clicked", () => apply_data_path(""));
+
+  const entry_path_chosen = (path: string) => {
+    const resolved = resolve_data_file_path(path);
+    data_entry.text = resolved;
+    apply_button.sensitive = resolved !== current_resolved_path();
+  };
+
+  choose_folder_button.connect("clicked", () => {
+    choose_popover.popdown();
+    const dialog = new Gtk.FileDialog({
+      title: _("Choose Folder"),
+      accept_label: _("Select"),
+    });
+    dialog.select_folder(prefs, null, (_dialog, result) => {
+      try {
+        const folder = dialog.select_folder_finish(result);
+        const path = folder.get_path();
+        if (path) entry_path_chosen(path);
+      } catch {
+        // Chooser cancelled or failed; keep the current entry.
+      }
+    });
+  });
+
+  choose_file_button.connect("clicked", () => {
+    choose_popover.popdown();
+    const dialog = new Gtk.FileDialog({
+      title: _("Choose Data File"),
+      accept_label: _("Select"),
+    });
+    dialog.open(prefs, null, (_dialog, result) => {
+      try {
+        const file = dialog.open_finish(result);
+        const path = file.get_path();
+        if (path) entry_path_chosen(path);
+      } catch {
+        // Chooser cancelled or failed; keep the current entry.
+      }
+    });
+  });
+
+  const data_path_changed_id = settings.connect(
+    "changed::data-file-path",
+    refresh_data_row,
+  );
+  cleanups.push(() => settings.disconnect(data_path_changed_id));
+
+  update_data_status();
+  data_group.add(data_row);
+  page.add(data_group);
+
   prefs.add(page);
 
   // -- Colors -------------------------------------------------------------

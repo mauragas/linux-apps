@@ -43,6 +43,21 @@
 			<summary>Show all notes</summary>
 			<description>Whether to show the all notes window or note</description>
 		</key>
+		<key name="data-file-path" type="s">
+			<default>''</default>
+			<summary>Shared data file path</summary>
+			<description>Absolute path to the single JSON file holding all notes, settings, and (via the GNOME Shell extension) window positions. A folder path (an existing directory, or one ending in /) resolves to sticky-notes.json inside that folder. Empty means the default split storage: per-note files in the XDG data dir, settings in dconf, and positions in the extension state file. This key is the bootstrap pointer and is deliberately not stored inside the data file itself, so it can be set once after a reinstall to point at an existing backup file</description>
+		</key>
+		<!-- Internal: set by Preferences before pointing data-file-path at an
+		     existing file, cleared by the app at next startup. While set, the
+		     extension must not save window positions (the still-running app's
+		     pre-restart layout would overwrite the restore source's saved
+		     positions on shutdown). Not part of the settings snapshot. -->
+		<key name="data-file-switch-pending" type="b">
+			<default>false</default>
+			<summary>Data file switch pending restart</summary>
+			<description>Internal handshake: true while a switch to an existing data file awaits an app restart. The GNOME Shell extension suppresses position saves meanwhile; the app clears it at startup</description>
+		</key>
 		<key name="start-on-boot" type="b">
 			<default>false</default>
 			<summary>Start on boot</summary>

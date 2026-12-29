@@ -38,7 +38,7 @@ cd apps/sticky-notes
    (use `--prefix=DIR` for another prefix; make sure `$DIR/bin` is in
    your `PATH`),
 2. installs the extension files (`extension.js`, `metadata.json`,
-   `geometry.js`) into `~/.local/share/gnome-shell/extensions/sticky-notes`
+   `geometry.js`, `datafile.js`) into `~/.local/share/gnome-shell/extensions/sticky-notes`
    (also disabling/removing any legacy
    `sticky-notes-arranger@mauragas.github.io` and migrating its saved
    state), and enables it,
@@ -84,7 +84,9 @@ alone cannot restore positions on Wayland; only code running inside
 GNOME Shell (Mutter, via `Meta.Window.move_resize_frame`) can. The
 extension tracks Sticky Notes windows, saves their rect + monitor after
 1.5 s of inactivity (also on close/disable/logout) to
-`~/.local/state/gnome-shell/sticky-notes/window-state.json`, and restores
+`~/.local/state/gnome-shell/sticky-notes/window-state.json` — or, when a
+data file is configured (see "Single-file storage" below), into that
+file's `windowPositions` section instead — and restores
 them (relative to the monitor's work area) when the app reopens a note.
 A note with a saved position is kept hidden while its rect is
 reapplied, and starting notes are only faded in together once every
@@ -118,10 +120,12 @@ only window positions fall back to the compositor's default placement.
 > snippets in plain text.
 
 Distributable extension zip (note `--extra-source`: `gnome-extensions
-pack` omits `geometry.js` by default, which would break the extension):
+pack` omits `geometry.js` and `datafile.js` by default, which would break
+the extension):
 
 ```bash
 gnome-extensions pack --extra-source=geometry.js \
+    --extra-source=datafile.js \
     --out-dir=/tmp/sticky-notes-pack .
 # install with: gnome-extensions install /tmp/sticky-notes-pack/sticky-notes.shell-extension.zip
 ```
@@ -183,18 +187,60 @@ As with position restore, notes sharing the same first line share a
 title and are matched to windows by that title, so their sizes may be
 swapped between them.
 
+### Single-file storage: backup & restore
+
+By default notes live in per-note files under
+`~/.local/share/io.github.mauragas.sticky-notes/notes/`, settings in dconf,
+and window positions in the extension's state file. **Preferences → Data**
+lets you instead point the app at one JSON file (any path, e.g. in a
+backup or synced directory — or simply pick the folder and let it use
+`sticky-notes.json` inside it): all notes (text, formatting, style, size,
+open state), all settings (colours, fonts, defaults, snapping…), and —
+with the extension — window positions and monitors are then stored in
+that single file, updated live as you work. The app owns the `notes` and
+`settings` sections and the extension owns `windowPositions`; both write
+atomically and preserve each other's sections.
+
+- **Backing up** is just copying/syncing that file. **Restoring** after a
+  reinstall or on a new machine: install Sticky Notes, open
+  Preferences → Data, set the path to the file, and restart when prompted —
+  notes, settings, start-on-boot, and (with the extension) window
+  positions/monitors come back from the file. The path itself is the one
+  setting kept in dconf (a fresh install cannot know where the file is
+  until you tell it); reinstalling normally does not wipe dconf, so
+  usually you only set it once ever.
+- Setting a path that does not exist yet creates it, seeded with your
+  current notes/settings and the extension's current positions. Setting
+  one that already holds a data file asks for confirmation (it replaces
+  the currently loaded notes/settings; the old copies are left untouched)
+  and restarts the app. **Clear** returns to the built-in split storage
+  and leaves the file untouched.
+- If the file becomes unreadable, it is never overwritten — the app falls
+  back to the built-in storage and says so in Preferences → Data, so the
+  file stays available for recovery. Fix or replace it, then restart.
+- Notes are plain text in the file, like the per-note files before. Edit
+  the file only while Sticky Notes is quit (running-app saves would
+  overwrite hand edits to the notes/settings sections), and do not run
+  two machines against one synced file at the same time — sections are
+  preserved, but concurrent edits are last-writer-wins.
+
 `STICKY_NOTES_DEBUG=1` in the GNOME Shell environment enables verbose
 extension logs.
 
 ## Privacy
 
-Everything stays on your machine: notes are stored only in
+Everything stays on your machine: by default notes are stored only in
 `~/.local/share/io.github.mauragas.sticky-notes/notes/`, and the
 extension's window-state file (see "Why an extension?" above) only in
-`~/.local/state/gnome-shell/sticky-notes/`. There is no network access,
-account, sync, or telemetry in either the app or the extension. Deleting
-either directory is safe; the app simply restarts with no notes /
-default window positions.
+`~/.local/state/gnome-shell/sticky-notes/`. If you configure a data file
+(Preferences → Data), notes, settings and positions are instead stored
+in that one plain-text JSON file at the path you chose — and in the
+built-in locations only as much as the fallback described there. There
+is no network access, account, sync, or telemetry in either the app or
+the extension. Deleting either directory is safe; the app simply
+restarts with no notes / default window positions (deleting a configured
+data file is likewise safe: it is recreated from the built-in storage on
+next launch if that still exists, otherwise empty).
 
 ## Uninstall
 
@@ -206,6 +252,9 @@ rm -rf ~/.local/share/gnome-shell/extensions/sticky-notes
 ninja -C apps/sticky-notes/app/_build uninstall
 rm -rf ~/.local/share/io.github.mauragas.sticky-notes   # optional: deletes your notes
 ```
+
+Uninstalling never touches a configured data file — delete it yourself
+if you no longer want the backup.
 
 ## Tests
 

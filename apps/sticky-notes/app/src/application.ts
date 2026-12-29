@@ -9,12 +9,18 @@ import { StickyNotes } from "./notes.js";
 import { ensure_style_colors_provider, Note, settings } from "./util.js";
 import {
   delete_note as delete_note_from_store,
+  init_settings_persistence,
+  load_data_file_settings,
   load_notes,
   save_note,
   save_notes,
 } from "./store.js";
 import { Window } from "./window.js";
-import { show_preferences_window } from "./preferences.js";
+import {
+  is_start_on_boot_enabled,
+  set_start_on_boot_enabled,
+  show_preferences_window,
+} from "./preferences.js";
 
 export class Application extends Adw.Application {
   private window: StickyNotes | null = null;
@@ -56,12 +62,30 @@ export class Application extends Adw.Application {
     this.init_actions();
 
     try {
+      // Single-file mode: push the data file's settings snapshot into
+      // GSettings before anything reads it (notes included), then persist
+      // later changes back debounced. A missing file is seeded by
+      // load_notes from the split stores.
+      const snapshot_applied = load_data_file_settings();
+
       for (const note of load_notes()) {
         this.track_note(note);
         this.notes_list.append(note);
       }
 
       this.sort_notes();
+
+      init_settings_persistence();
+
+      // Restore autostart from the snapshot: the autostart file is
+      // authoritative at runtime, the snapshot only records the preference
+      // to re-apply (e.g. after a reinstall wiped ~/.config/autostart).
+      if (
+        snapshot_applied && settings.get_boolean("start-on-boot")
+        && !is_start_on_boot_enabled()
+      ) {
+        set_start_on_boot_enabled(true);
+      }
     } catch (error) {
       console.error(error);
     }

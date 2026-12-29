@@ -281,6 +281,7 @@ install_extension() {
         cp "$SRC_DIR/extension.js" "$DEST_DIR/extension.js"
         cp "$SRC_DIR/metadata.json" "$DEST_DIR/metadata.json"
         cp "$SRC_DIR/geometry.js" "$DEST_DIR/geometry.js"
+        cp "$SRC_DIR/datafile.js" "$DEST_DIR/datafile.js"
 
         echo "Installed extension files into $DEST_DIR"
     fi

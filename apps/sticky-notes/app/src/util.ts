@@ -333,6 +333,134 @@ export function parse_style_colors(value: string, style: Style): StyleColors {
   return result;
 }
 
+// ---------------------------------------------------------------------------
+// Settings snapshot for the single-file data store (see store.ts)
+//
+// The portable user configuration persisted inside the shared JSON file.
+// Deliberately EXCLUDED: `data-file-path` (the bootstrap pointer to the file
+// itself; it must live in dconf so it can be set once after a reinstall) and
+// the arrange RPC keys (`arrange-request`/`arrange-data`/`arrange-handled`,
+// transient app<->extension handshake state that must never be persisted to
+// a possibly-synced file). `start-on-boot` is included as a snapshot value
+// only: the XDG autostart file remains authoritative at runtime, and the
+// snapshot is re-applied to it once at startup in file mode
+// (see application.ts).
+
+export type SettingsSnapshotValue = string | number | boolean;
+export type SettingsSnapshot = Record<string, SettingsSnapshotValue>;
+
+const SNAPSHOT_BOOL_KEYS = [
+  "confirm-delete",
+  "snap-to-notes",
+  "show-all-notes",
+  "start-on-boot",
+] as const;
+const SNAPSHOT_INT_KEYS = [
+  "color-scheme",
+  "default-height",
+  "default-note-height",
+  "default-note-width",
+  "default-width",
+  "snap-gap",
+] as const;
+const SNAPSHOT_STRING_KEYS = [
+  "font",
+  ...customizable_styles.map((style) => style_color_key(style)),
+] as const;
+
+export const SETTINGS_SNAPSHOT_KEYS: string[] = [
+  ...SNAPSHOT_BOOL_KEYS,
+  ...SNAPSHOT_INT_KEYS,
+  ...SNAPSHOT_STRING_KEYS,
+  "default-style",
+];
+
+/** Current portable configuration, as stored in the shared data file. */
+export function collect_settings_snapshot(): SettingsSnapshot {
+  const snapshot: SettingsSnapshot = {};
+  for (const key of SNAPSHOT_BOOL_KEYS) {
+    try {
+      snapshot[key] = settings.get_boolean(key);
+    } catch (error) {
+      console.error(`collect_settings_snapshot: ${key}: ${error}`);
+    }
+  }
+  for (const key of SNAPSHOT_INT_KEYS) {
+    try {
+      snapshot[key] = settings.get_int(key);
+    } catch (error) {
+      console.error(`collect_settings_snapshot: ${key}: ${error}`);
+    }
+  }
+  for (const key of SNAPSHOT_STRING_KEYS) {
+    try {
+      snapshot[key] = settings.get_string(key);
+    } catch (error) {
+      console.error(`collect_settings_snapshot: ${key}: ${error}`);
+    }
+  }
+  try {
+    snapshot["default-style"] = Style[
+      settings.get_enum("default-style") as Style
+    ];
+  } catch (error) {
+    console.error(`collect_settings_snapshot: default-style: ${error}`);
+  }
+  return snapshot;
+}
+
+/**
+ * Push a snapshot read from the shared data file into GSettings. Only known
+ * keys with correctly-typed values are applied (unknown/future keys are
+ * ignored for forward compatibility); everything else keeps its current
+ * dconf value. Existing `changed::` listeners (SETTINGS cache, color
+ * scheme, style colors, font) pick the values up automatically.
+ */
+export function apply_settings_snapshot(
+  snapshot: Record<string, unknown>,
+): void {
+  for (const key of SNAPSHOT_BOOL_KEYS) {
+    const value = snapshot[key];
+    if (typeof value !== "boolean") continue;
+    try {
+      settings.set_boolean(key, value);
+    } catch (error) {
+      console.error(`apply_settings_snapshot: ${key}: ${error}`);
+    }
+  }
+  for (const key of SNAPSHOT_INT_KEYS) {
+    const value = snapshot[key];
+    if (typeof value !== "number" || !Number.isFinite(value)) continue;
+    try {
+      settings.set_int(key, Math.round(value));
+    } catch (error) {
+      console.error(`apply_settings_snapshot: ${key}: ${error}`);
+    }
+  }
+  for (const key of SNAPSHOT_STRING_KEYS) {
+    const value = snapshot[key];
+    if (typeof value !== "string") continue;
+    try {
+      settings.set_string(key, value);
+    } catch (error) {
+      console.error(`apply_settings_snapshot: ${key}: ${error}`);
+    }
+  }
+  const defaultStyle = snapshot["default-style"];
+  if (typeof defaultStyle === "string") {
+    const style = (Style as unknown as Record<string, unknown>)[
+      defaultStyle
+    ];
+    if (typeof style === "number" && styles.includes(style as Style)) {
+      try {
+        settings.set_enum("default-style", style as Style);
+      } catch (error) {
+        console.error(`apply_settings_snapshot: default-style: ${error}`);
+      }
+    }
+  }
+}
+
 /** Effective colors for every customizable style, keyed by style name. */
 export function resolve_style_colors(): Map<string, StyleColors> {
   const palette = new Map<string, StyleColors>();

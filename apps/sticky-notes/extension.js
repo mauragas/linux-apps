@@ -18,6 +18,15 @@ import {
     shouldHoldWindowUntilRestored,
 } from './geometry.js';
 
+import {
+    extractPositions,
+    mergePositions,
+    parseDataFile,
+    resolveDataPath,
+    sanitizePositions,
+    serializeDataFile,
+} from './datafile.js';
+
 const STICKY_WM_CLASSES = new Set([
     'io.github.mauragas.sticky-notes',
     'sticky notes',
@@ -100,9 +109,10 @@ export default class StickyNotesExtension extends Extension {
             if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.EXISTS))
                 throw e;
         }
-        this._stateFile = Gio.File.new_for_path(
+        this._legacyStateFile = Gio.File.new_for_path(
             GLib.build_filenamev([stateDirPath, STATE_FILENAME]));
-        this._savedState = this._loadState();
+        this._stateFile = this._legacyStateFile;
+        this._sharedFile = null;
         this._restoredTitles = new Set();
         this._trackedWindows = new Map();
         this._wmClassWatchers = new Map();
@@ -122,6 +132,15 @@ export default class StickyNotesExtension extends Extension {
         this._snapGioSettings = null;
         this._snapSettingsIds = [];
         this._loadSnapSettings();
+
+        // Resolve the state target only now that the settings object exists:
+        // with `data-file-path` set, positions live in that file's
+        // windowPositions section (app-owned sections preserved on write);
+        // otherwise the legacy window-state.json above is used as before.
+        this._sharedFile = this._sharedDataFile();
+        this._stateFile = this._sharedFile ?? this._legacyStateFile;
+        this._suppressPositionSaves = this._readSwitchPending();
+        this._savedState = this._loadState();
 
         this._log(`enabled — loaded ${Object.keys(this._savedState).length} saved positions`);
 
@@ -201,6 +220,10 @@ export default class StickyNotesExtension extends Extension {
         this._saveAllPositions();
 
         this._monitorTopology = null;
+        this._sharedFile = null;
+        this._suppressPositionSaves = null;
+        this._stateFile = null;
+        this._legacyStateFile = null;
         this._savedState = null;
         this._restoredTitles = null;
         this._restoreGraceUntil = null;
@@ -737,6 +760,10 @@ export default class StickyNotesExtension extends Extension {
     }
 
     _saveWindowPosition(window) {
+        if (this._suppressPositionSaves) {
+            this._log('save suppressed: data file switch pending restart');
+            return;
+        }
         const title = window.get_title();
         if (!title)
             return;
@@ -860,7 +887,93 @@ export default class StickyNotesExtension extends Extension {
                 () => this._refreshSnapSettings()),
             this._snapGioSettings.connect('changed::arrange-request',
                 () => this._onArrangeRequested()),
+            this._snapGioSettings.connect('changed::data-file-path',
+                () => this._onDataFilePathChanged()),
+            this._snapGioSettings.connect('changed::data-file-switch-pending',
+                () => this._onSwitchPendingChanged()),
         ];
+    }
+
+    // --- Shared single-file data store ---------------------------------------
+    //
+    // With the app's `data-file-path` setting non-empty, window positions
+    // live in that file's windowPositions section instead of the legacy
+    // window-state.json. The path is the bootstrap pointer kept in dconf
+    // (see app/src/store.ts); a leading ~/ is expanded like the app does,
+    // and a folder path resolves to sticky-notes.json inside it.
+
+    _sharedDataFile() {
+        if (!this._snapGioSettings)
+            return null;
+        try {
+            const raw = (this._snapGioSettings.get_string('data-file-path') || '').trim();
+            if (!raw)
+                return null;
+            const expanded = raw === '~'
+                ? GLib.get_home_dir()
+                : raw.startsWith('~/')
+                    ? GLib.build_filenamev([GLib.get_home_dir(), raw.slice(2)])
+                    : raw;
+            const file = Gio.File.new_for_path(expanded);
+            let isDirectory = raw.endsWith('/');
+            if (!isDirectory) {
+                try {
+                    isDirectory = file.query_file_type(
+                        Gio.FileQueryInfoFlags.NONE, null) === Gio.FileType.DIRECTORY;
+                } catch (e) {
+                    this._log(`data-file-path type check failed: ${e}`);
+                }
+            }
+            return Gio.File.new_for_path(resolveDataPath(expanded, isDirectory));
+        } catch (e) {
+            this._log(`data-file-path unreadable, using legacy state file: ${e}`);
+            return null;
+        }
+    }
+
+    _readSwitchPending() {
+        try {
+            return !!this._snapGioSettings?.get_boolean('data-file-switch-pending');
+        } catch (e) {
+            this._log(`data-file-switch-pending unreadable: ${e}`);
+            return false;
+        }
+    }
+
+    // Handshake from Preferences (see _onDataFilePathChanged): while a
+    // switch to an *existing* data file awaits the app restart, saving the
+    // current (pre-restart) window rects would overwrite the restore
+    // source's saved positions on shutdown. The app clears the flag at
+    // startup, which lifts the suppression here.
+    _onSwitchPendingChanged() {
+        const pending = this._readSwitchPending();
+        if (pending === this._suppressPositionSaves)
+            return;
+        this._suppressPositionSaves = pending;
+        this._log(`position saves ${pending ? 'suppressed' : 'resumed'} (data file switch pending)`);
+    }
+
+    // The app changed the configured data file (Preferences → Data). Reload
+    // positions from the new target immediately: _loadState otherwise runs
+    // only at enable(), and a stale in-memory state would overwrite the new
+    // file's positions on the next debounced save. Already-visible windows
+    // are not moved; the new positions apply from the next app launch.
+    _onDataFilePathChanged() {
+        if (!this._trackedWindows || !this._savedState)
+            return;
+        const shared = this._sharedDataFile();
+        const prevPath = this._sharedFile?.get_path() ?? null;
+        const nextPath = shared?.get_path() ?? null;
+        if (prevPath === nextPath)
+            return;
+        this._sharedFile = shared;
+        this._stateFile = shared ?? this._legacyStateFile;
+        this._suppressPositionSaves = this._readSwitchPending();
+        this._revealAllHeldWindows();
+        this._restoredTitles?.clear();
+        this._savedState = this._loadState();
+        this._log(`data file changed -> ${nextPath ?? '(legacy window-state.json)'}`
+            + `; loaded ${Object.keys(this._savedState).length} saved positions`);
     }
 
     // --- Arrange all notes ----------------------------------------------------
@@ -1350,6 +1463,24 @@ export default class StickyNotesExtension extends Extension {
     }
 
     _loadState() {
+        if (this._sharedFile) {
+            try {
+                const [ok, contents] = this._sharedFile.load_contents(null);
+                if (!ok)
+                    return {};
+                const parsed = parseDataFile(
+                    new TextDecoder('utf-8').decode(contents));
+                if (!parsed.ok) {
+                    this._log(`ignoring unreadable data file: ${parsed.error}`);
+                    return {};
+                }
+                return extractPositions(parsed.data);
+            } catch (e) {
+                this._log(`ignoring unreadable data file: ${e}`);
+            }
+            return {};
+        }
+
         try {
             const [ok, contents] = this._stateFile.load_contents(null);
             if (!ok)
@@ -1363,11 +1494,7 @@ export default class StickyNotesExtension extends Extension {
             // notes) are dropped too: they are never restored or
             // re-saved (see _restoreWindow), so keeping them would
             // only leave stale rects behind in the state file.
-            return Object.fromEntries(
-                Object.entries(parsed).filter(([title, v]) =>
-                    !isDefaultPlacementWindowTitle(title)
-                    && v && typeof v === 'object'
-                    && [v.x, v.y, v.width, v.height].every(Number.isFinite)));
+            return sanitizePositions(parsed);
         } catch (e) {
             this._log(`ignoring unreadable state file: ${e}`);
         }
@@ -1375,6 +1502,58 @@ export default class StickyNotesExtension extends Extension {
     }
 
     _writeState(state) {
+        if (this._suppressPositionSaves) {
+            this._log('write suppressed: data file switch pending restart');
+            return;
+        }
+        if (this._sharedFile) {
+            // Section co-writer: re-read the shared file, preserve the
+            // app-owned settings/notes sections verbatim, and replace only
+            // windowPositions. Union with the on-disk positions first so a
+            // reload that raced the app's seeding write cannot drop entries
+            // for currently-closed notes (stale titles accumulate exactly
+            // like they always have in the legacy state file).
+            try {
+                let base = {v: 1, settings: {}, notes: [], windowPositions: {}};
+                if (this._sharedFile.query_exists(null)) {
+                    const [ok, contents] = this._sharedFile.load_contents(null);
+                    if (ok) {
+                        const parsed = parseDataFile(
+                            new TextDecoder('utf-8').decode(contents));
+                        if (!parsed.ok) {
+                            // Never overwrite a file we cannot parse: it is
+                            // the user's backup and stays for recovery.
+                            console.error('[sticky-notes] Refusing to overwrite'
+                                + ` unreadable data file: ${parsed.error}`);
+                            return;
+                        }
+                        base = parsed.data;
+                    }
+                }
+                const parent = this._sharedFile.get_parent();
+                if (parent) {
+                    try {
+                        parent.make_directory_with_parents(null);
+                    } catch (e) {
+                        if (!e.matches(Gio.IOErrorEnum, Gio.IOErrorEnum.EXISTS))
+                            throw e;
+                    }
+                }
+                const positions = {
+                    ...extractPositions(base),
+                    ...sanitizePositions(state),
+                };
+                this._sharedFile.replace_contents(
+                    new TextEncoder().encode(
+                        serializeDataFile(mergePositions(base, positions))),
+                    null, false,
+                    Gio.FileCreateFlags.NONE, null);
+            } catch (e) {
+                console.error(`[sticky-notes] Failed to save data file: ${e}`);
+            }
+            return;
+        }
+
         try {
             this._stateFile.replace_contents(
                 new TextEncoder().encode(JSON.stringify(state, null, 2)),

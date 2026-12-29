@@ -208,19 +208,58 @@ function current_font_desc() {
 }
 
 export function show_preferences_window(application: Application) {
-  if (preferences_window) {
+  // A closed preferences window is invisible but not yet disposed: the
+  // widget "destroy" signal fires only at dispose time, which the JS
+  // reference below itself postpones indefinitely. Presenting such a
+  // stale window yields a zombie ("A window is shown after it has been
+  // destroyed") whose headerbar close button and shortcuts are dead, so
+  // only a still-visible window counts as the live singleton. The
+  // close-request handler below clears the reference synchronously on
+  // every close path, and the destroy handler is identity-guarded so a
+  // late dispose of a previous window cannot clear a newer one.
+  if (preferences_window?.get_visible()) {
     preferences_window.present();
     return;
   }
+  preferences_window = null;
 
+  // Deliberately NOT transient-for or modal to the window it was opened
+  // from: as a modal transient it was placed over (replacing) that note
+  // window, grouped with it by the window manager, and the note could
+  // not be used while preferences were open. As an independent
+  // application window it gets its own placement and the notes stay
+  // usable underneath it. Registered with the application (instead of
+  // inheriting it via transient-for) so the app still tracks and
+  // tears it down with the other windows.
   const prefs = new Adw.PreferencesWindow({
     title: _("Preferences"),
-    transient_for: application.active_window,
-    modal: true,
+    application,
+    modal: false,
   });
+  // AdwPreferencesWindow's template defaults modal to true and wins
+  // over the construction property above, so clear it explicitly
+  // before the window is mapped.
+  prefs.set_modal(false);
   preferences_window = prefs;
+
+  // Disconnects for the settings/style-manager handlers registered
+  // below; run once when the window starts closing (see above) so
+  // stale closures cannot retain this window's widget tree or fire on
+  // destroyed widgets during later settings changes.
+  const cleanups: Array<() => void> = [];
+  let cleaned_up = false;
+  const cleanup = () => {
+    if (cleaned_up) return;
+    cleaned_up = true;
+    for (const disconnect of cleanups) disconnect();
+  };
+  prefs.connect("close-request", () => {
+    if (preferences_window === prefs) preferences_window = null;
+    cleanup();
+  });
   prefs.connect("destroy", () => {
-    preferences_window = null;
+    if (preferences_window === prefs) preferences_window = null;
+    cleanup();
   });
 
   const page = new Adw.PreferencesPage({
@@ -254,7 +293,7 @@ export function show_preferences_window(application: Application) {
       settings.set_int("color-scheme", scheme_row.selected);
     }
   });
-  settings.connect("changed::color-scheme", () => {
+  const scheme_changed_id = settings.connect("changed::color-scheme", () => {
     const value = clamp_scheme(settings.get_int("color-scheme"));
     if (value !== scheme_row.selected) {
       scheme_updating = true;
@@ -262,6 +301,7 @@ export function show_preferences_window(application: Application) {
       scheme_updating = false;
     }
   });
+  cleanups.push(() => settings.disconnect(scheme_changed_id));
   appearance_group.add(scheme_row);
   page.add(appearance_group);
 
@@ -289,7 +329,7 @@ export function show_preferences_window(application: Application) {
       settings.set_enum("default-style", styles[style_row.selected]);
     }
   });
-  settings.connect("changed::default-style", () => {
+  const style_changed_id = settings.connect("changed::default-style", () => {
     const index = styles.indexOf(settings.get_enum("default-style") as Style);
     if (index >= 0 && index !== style_row.selected) {
       style_updating = true;
@@ -297,6 +337,7 @@ export function show_preferences_window(application: Application) {
       style_updating = false;
     }
   });
+  cleanups.push(() => settings.disconnect(style_changed_id));
   notes_group.add(style_row);
 
   const make_size_row = (key: string, title: string) => {
@@ -381,7 +422,8 @@ export function show_preferences_window(application: Application) {
   font_reset.connect("clicked", () => {
     settings.set_string("font", "");
   });
-  settings.connect("changed::font", update_font_row);
+  const font_changed_id = settings.connect("changed::font", update_font_row);
+  cleanups.push(() => settings.disconnect(font_changed_id));
   update_font_row();
   text_group.add(font_row);
 
@@ -570,10 +612,11 @@ export function show_preferences_window(application: Application) {
     colors_group.add(expander);
   }
 
-  style_manager.connect("notify::dark", () => {
+  const dark_changed_id = style_manager.connect("notify::dark", () => {
     update_colors_description();
     for (const refresh of refreshers) refresh();
   });
+  cleanups.push(() => style_manager.disconnect(dark_changed_id));
 
   colors_page.add(colors_group);
   prefs.add(colors_page);

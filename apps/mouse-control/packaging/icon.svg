@@ -1,9 +1,60 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">
-  <rect x="34" y="10" width="60" height="108" rx="30" fill="#2b2b30" stroke="#8a8a94" stroke-width="3"/>
-  <line x1="64" y1="12" x2="64" y2="46" stroke="#8a8a94" stroke-width="2"/>
-  <rect x="57" y="24" width="14" height="24" rx="7" fill="#151517" stroke="#8a8a94" stroke-width="2"/>
-  <circle cx="64" cy="36" r="3.5" fill="#e0e0e6"/>
-  <rect x="24" y="62" width="10" height="16" rx="4" fill="#3a3a41" stroke="#8a8a94" stroke-width="2"/>
-  <rect x="24" y="84" width="10" height="16" rx="4" fill="#3a3a41" stroke="#8a8a94" stroke-width="2"/>
-  <rect x="56" y="14" width="16" height="8" rx="4" fill="#3a3a41" stroke="#8a8a94" stroke-width="2"/>
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- App icon for mouse-control: original top-view mouse drawing (MIT,
+     like the rest of this repository). 128x128 scalable app icon:
+     dark rounded-square plate, light sculpted mouse shell with
+     scroll wheel, SmartShift button, thumbwheel strip and side
+     buttons on the thumb rest (the lower one accented). Shapes are
+     filled and chunky so the icon stays legible down to 16px. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" version="1.1">
+  <title>Mouse Control</title>
+  <desc>Top view of a computer mouse with scroll wheel, thumbwheel
+    and side buttons, on a dark rounded-square background.</desc>
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4b5265"/>
+      <stop offset="1" stop-color="#252932"/>
+    </linearGradient>
+    <linearGradient id="shell" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#edede9"/>
+      <stop offset="1" stop-color="#c9c9c3"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="2" y="2" width="124" height="124" rx="30" fill="url(#bg)"/>
+
+  <!-- Mouse shell: sculpted outline with a thumb-rest bulge on the
+       lower left. -->
+  <path d="M 64,13 C 80,13 91,25 92.5,42 C 94,60 93,78 91,94
+           C 89.5,106 84,113 74,114.5 C 66,115.7 54,115.2 46,112
+           C 36.5,108.4 31,100.5 31.5,88 C 31.9,78.5 34.3,71.5 35,63.5
+           C 35.6,48 38.5,33.5 46.5,23.5 C 52.5,16.2 58,13 64,13 Z"
+        fill="url(#shell)" stroke="#83837d" stroke-width="3"
+        stroke-linejoin="round"/>
+
+  <!-- Click-plate split above the wheel and the plate seam below it. -->
+  <path d="M 64,16 L 64,25" fill="none" stroke="#9d9d98"
+        stroke-width="2.5" stroke-linecap="round"/>
+  <path d="M 47,71 C 58,76.5 72,76.5 87,70" fill="none"
+        stroke="#a6a6a1" stroke-width="2.5" stroke-linecap="round"/>
+
+  <!-- Scroll wheel with grip ticks. -->
+  <rect x="58" y="31" width="12" height="25" rx="6"
+        fill="#2f2f36" stroke="#17171b" stroke-width="2"/>
+  <path d="M 61.5,39.5 L 66.5,39.5 M 61.5,46.5 L 66.5,46.5" fill="none"
+        stroke="#d9d9d4" stroke-width="2" stroke-linecap="round"/>
+
+  <!-- SmartShift button just behind the wheel. -->
+  <rect x="59" y="59.5" width="10" height="7" rx="3.5" fill="#43434b"/>
+
+  <!-- Thumbwheel strip embedded in the left edge of the shell. -->
+  <rect x="35" y="60" width="9" height="27" rx="4.5"
+        fill="#b5b5b0" stroke="#83837d" stroke-width="2"/>
+  <path d="M 37.8,68.5 L 41.2,68.5 M 37.8,76.5 L 41.2,76.5 M 37.8,84.5 L 41.2,84.5"
+        fill="none" stroke="#7c7c77" stroke-width="1.8"
+        stroke-linecap="round"/>
+
+  <!-- Side buttons on the thumb rest; the lower one is accented. -->
+  <rect x="38" y="92" width="14" height="6.5" rx="3.25" fill="#43434b"/>
+  <rect x="38" y="101.5" width="14" height="6.5" rx="3.25"
+        fill="#4f8fe8" stroke="#2f66b3" stroke-width="1.5"/>
 </svg>

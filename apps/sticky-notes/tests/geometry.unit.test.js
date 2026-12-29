@@ -423,14 +423,81 @@ test('arrange: a single note is centred in the work area at natural size', () =>
     assert.deepEqual(res, [rect(810, 420, 300, 200)]);
 });
 
-test('arrange: notes are laid out in input order in one row when they fit', () => {
+test('arrange: equal-area grids break ties toward the balanced block', () => {
     const res = computeArrangeLayout(
         [size(300, 300), size(300, 300), size(300, 300), size(300, 300)], WA, 0);
-    // Fewest rows wins: 4 columns x 1 row, centred as a block.
+    // 4x1, 2x2 and 1x4 all occupy 360000px² (1x4 exceeds the work-area
+    // height); the 2x2 block's aspect is closest to the work area's,
+    // so it wins over the single row.
     assert.deepEqual(res, [
-        rect(360, 370, 300, 300), rect(660, 370, 300, 300),
-        rect(960, 370, 300, 300), rect(1260, 370, 300, 300),
+        rect(660, 220, 300, 300), rect(960, 220, 300, 300),
+        rect(660, 520, 300, 300), rect(960, 520, 300, 300),
     ]);
+});
+
+test('arrange: least-area both-axes grid wins over row and column strips (live 5-note case)', () => {
+    // Sizes from the live session. The single column (264x1284) and
+    // single row (1150x358) are strips and excluded while a
+    // both-axes grid fits; least area among 2..4 columns is
+    // 3 columns x 2 rows (620x649), spreading sideways AND up/down.
+    const wa = rect(2560, 701, 2560, 1384);
+    const res = computeArrangeLayout(
+        [size(206, 137), size(206, 137), size(206, 290), size(264, 358), size(264, 358)],
+        wa, 1);
+    assert.deepEqual(res, [
+        rect(3530, 1069, 206, 137),
+        rect(3737, 1069, 206, 137),
+        rect(3944, 1069, 206, 290),
+        rect(3530, 1360, 264, 358),
+        rect(3795, 1360, 264, 358),
+    ]);
+});
+
+test('arrange: two notes fall back to the strip matching the screen shape', () => {
+    // Every 2-note grid is a strip; on a portrait work area the
+    // column's aspect is closest to the screen's, so it wins.
+    const wa = rect(0, 0, 800, 1600);
+    const res = computeArrangeLayout([size(206, 137), size(206, 137)], wa, 1);
+    assert.deepEqual(res, [
+        rect(297, 663, 206, 137),
+        rect(297, 801, 206, 137),
+    ]);
+});
+
+test('arrange: chosen block area is minimal among fitting column counts', () => {
+    // Independent recomputation of each column count's block size.
+    const blockFor = (sizes, cols, gap) => {
+        let totalW = 0;
+        let totalH = 0;
+        for (let i = 0; i < sizes.length; i += cols) {
+            const row = sizes.slice(i, i + cols);
+            totalW = Math.max(totalW,
+                row.reduce((a, s) => a + s.width, 0) + gap * (row.length - 1));
+            totalH += Math.max(...row.map(s => s.height)) + (i > 0 ? gap : 0);
+        }
+        return {totalW, totalH, fits: totalW <= WA.width && totalH <= WA.height};
+    };
+    const scenarios = [
+        [size(206, 137), size(520, 640), size(180, 200), size(320, 320)],
+        [size(600, 200), size(200, 600), size(200, 200), size(450, 300), size(300, 380)],
+        [size(150, 500), size(150, 500), size(700, 180)],
+    ];
+    for (const sizes of scenarios) {
+        const res = computeArrangeLayout(sizes, WA, 6);
+        const minX = Math.min(...res.map(r => r.x));
+        const maxX = Math.max(...res.map(r => r.x + r.width));
+        const minY = Math.min(...res.map(r => r.y));
+        const maxY = Math.max(...res.map(r => r.height + r.y));
+        const chosenArea = (maxX - minX) * (maxY - minY);
+        // Preferred pool: both-axes grids (1 < cols < n); these
+        // scenarios all have at least one fitting.
+        const fittingAreas = sizes.map((_, i) => ({cols: i + 1, ...blockFor(sizes, i + 1, 6)}))
+            .filter(b => b.fits && b.cols > 1 && b.cols < sizes.length)
+            .map(b => b.totalW * b.totalH);
+        assert.ok(fittingAreas.length > 0);
+        assert.equal(chosenArea, Math.min(...fittingAreas),
+            `block area ${chosenArea} should be minimal among both-axes ${fittingAreas}`);
+    }
 });
 
 test('arrange: the snap gap separates tiled notes', () => {
@@ -439,8 +506,11 @@ test('arrange: the snap gap separates tiled notes', () => {
 });
 
 test('arrange: heterogeneous sizes keep input order and per-note sizes', () => {
+    // Two notes: every grid is a strip, so the fallback picks the
+    // strip whose aspect is closest to the work area's — here the
+    // column (300x270, near-square) over the row (500x150).
     const res = computeArrangeLayout([size(200, 120), size(300, 150)], WA, 0);
-    assert.deepEqual(res, [rect(710, 445, 200, 120), rect(910, 445, 300, 150)]);
+    assert.deepEqual(res, [rect(810, 385, 200, 120), rect(810, 505, 300, 150)]);
 });
 
 test('arrange: non-finite sizes fall back to the minimum size', () => {
@@ -477,6 +547,45 @@ test('arrange: minimum-size notes that still cannot fit are clamped on-screen', 
         assert.ok(inside(r, wa), `rect inside work area: ${JSON.stringify(r)}`);
         assert.equal(r.width, ARRANGE_MIN_PX);
         assert.equal(r.height, ARRANGE_MIN_PX);
+    }
+});
+
+test('arrange: regression — enforced minimum sizes must not overlap (144px asked, 206px actual)', () => {
+    // Live bug: the app measured 144px-wide notes, Mutter enforced the
+    // headerbar-driven 206px minimum width, and the second note was
+    // placed 145px from the first — inside it. Layout at the enforced
+    // sizes (what the extension's verification pass relearns) must
+    // space notes by their actual size: no overlap, still centred.
+    const wa = rect(2560, 701, 2560, 1384);
+    const res = computeArrangeLayout([size(206, 137), size(206, 137)], wa, 1);
+    assert.deepEqual(res, [
+        rect(3634, 1325, 206, 137),
+        rect(3841, 1325, 206, 137),
+    ]);
+    assert.ok(res[1].x >= res[0].x + res[0].width, 'notes do not overlap');
+});
+
+test('arrange: no rects overlap whenever a fitting grid exists', () => {
+    const overlaps = (a, b) => a.x < b.x + b.width && b.x < a.x + a.width
+        && a.y < b.y + b.height && b.y < a.y + a.height;
+    const scenarios = [
+        {sizes: [size(144, 137), size(144, 137)], wa: rect(2560, 701, 2560, 1384), gap: 1},
+        {sizes: [size(206, 137), size(206, 137)], wa: rect(2560, 701, 2560, 1384), gap: 1},
+        {sizes: [size(320, 240), size(180, 420), size(500, 200), size(210, 210), size(260, 300)], wa: WA, gap: 8},
+        {sizes: Array.from({length: 9}, () => size(300, 300)), wa: WA, gap: 12},
+        {sizes: [size(900, 900), size(900, 200), size(200, 900)], wa: WA, gap: 0},
+    ];
+    for (const {sizes, wa, gap} of scenarios) {
+        const res = computeArrangeLayout(sizes, wa, gap);
+        assert.equal(res.length, sizes.length);
+        for (const r of res)
+            assert.ok(inside(r, wa), `inside work area: ${JSON.stringify(r)}`);
+        for (let i = 0; i < res.length; i++) {
+            for (let j = i + 1; j < res.length; j++) {
+                assert.ok(!overlaps(res[i], res[j]),
+                    `no overlap between ${JSON.stringify(res[i])} and ${JSON.stringify(res[j])}`);
+            }
+        }
     }
 });
 

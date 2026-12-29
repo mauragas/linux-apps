@@ -155,13 +155,20 @@ The note menu and the All Notes menu both have an **Arrange All Notes**
 item (under Preferences). It gathers every currently open note (closed
 notes stay closed) into a single grid centred on the primary monitor,
 in the order the notes were last modified, with the Preferences → Snap
-Gap spacing between tiles. Each note is first sized to the smallest
+Gap spacing between tiles. Every column count is tried and the grid
+whose bounding box occupies the least area wins — among grids that
+use both axes, so notes spread sideways and up/down as their sizes
+best fit together instead of collapsing into a single row or column. Each note is first sized to the smallest
 window that shows its full text without scrolling (short notes shrink
 to their longest line; long lines wrap at your default note width).
 Notes always stay inside the screen: if the natural sizes do not all
 fit, they are scaled down uniformly (down to a 120px minimum) until
 the grid fits, so a very long note may scroll again rather than spill
-off-screen.
+off-screen. Arranged notes never overlap when a fitting grid exists:
+sizes are floored at each window's own minimum size (the headerbar
+buttons alone force ~206px), and the extension re-checks the actual
+frame rects after moving and re-lays-out with the real sizes if the
+window manager enforced anything larger.
 
 Like snapping, arranging needs the GNOME Shell extension — only the
 extension can move and resize windows on Wayland. Without it (app-only

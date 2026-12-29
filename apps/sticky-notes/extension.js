@@ -45,6 +45,12 @@ const SAVE_DEBOUNCE_MS = 1500;
 // grab-op-begin/end (Forge does the same for live resize), and the snap
 // correction is applied once, on drop. Poll only runs during a grab.
 const SNAP_POLL_MS = 16;
+// Arrange-all-notes verification passes: after applying a layout, read
+// the windows' actual frame rects back (Mutter may have enforced a
+// larger minimum size than the app measured, which would overlap
+// neighbours) and re-layout with the learned sizes if any window grew.
+const ARRANGE_VERIFY_MS = 300;
+const ARRANGE_VERIFY_MAX = 3;
 const SNAP_SETTINGS_ID = 'io.github.mauragas.sticky-notes';
 const SNAP_UNCONSTRAINED_FLAG = 1024;
 const GUIDE_LINE_STYLE = 'background-color: rgba(255, 56, 96, 0.95); border-radius: 1px;';
@@ -877,7 +883,7 @@ export default class StickyNotesExtension extends Extension {
             return;
         }
         try {
-            this._applyArrange(settings);
+            this._applyArrange(settings, requestId);
         } catch (e) {
             this._log(`arrange failed: ${e}`);
         }
@@ -890,7 +896,7 @@ export default class StickyNotesExtension extends Extension {
         }
     }
 
-    _applyArrange(settings) {
+    _applyArrange(settings, requestId) {
         let entries;
         try {
             entries = JSON.parse(settings.get_string('arrange-data') || '[]');
@@ -938,8 +944,21 @@ export default class StickyNotesExtension extends Extension {
         if (matched.length === 0)
             return;
 
+        const effective = matched.map(m => ({width: m.size.width, height: m.size.height}));
+        this._arrangePass(matched, effective, rectOf(wa), requestId, 0);
+    }
+
+    // One arrange pass: lay out at the effective sizes and move every
+    // window, then (unless this was the last verification attempt)
+    // schedule a read-back of the actual frame rects. Mutter enforces
+    // each window's minimum size, which can exceed the size the app
+    // measured (its headerbar buttons alone forced 206px where 144px
+    // was requested) — laying out at the requested size then overlaps
+    // neighbours. If any window actually grew, re-layout with the
+    // learned sizes so the final placement never overlaps.
+    _arrangePass(matched, effective, workArea, requestId, attempt) {
         const rects = computeArrangeLayout(
-            matched.map(m => m.size), rectOf(wa), this._snapSettings.gap);
+            effective, workArea, this._snapSettings.gap);
         if (rects.length !== matched.length)
             return;
 
@@ -948,7 +967,7 @@ export default class StickyNotesExtension extends Extension {
             try {
                 if (window.get_maximized?.())
                     window.unmaximize(Meta.MaximizeFlags.BOTH);
-                this._log(`arrange: "${window.get_title() || ''}"`
+                this._log(`arrange(pass ${attempt}): "${window.get_title() || ''}"`
                     + ` -> x=${rect.x} y=${rect.y} w=${rect.width} h=${rect.height}`);
                 window.move_resize_frame(false, rect.x, rect.y,
                     rect.width, rect.height);
@@ -958,6 +977,48 @@ export default class StickyNotesExtension extends Extension {
         });
         // position-changed/size-changed handlers persist the new layout.
         this._queueSave();
+
+        if (attempt >= ARRANGE_VERIFY_MAX)
+            return;
+        this._later(ARRANGE_VERIFY_MS, () => {
+            if (!this._trackedWindows || !this._snapGioSettings)
+                return;
+            // A newer request supersedes this verification chain.
+            try {
+                if (this._snapGioSettings.get_int('arrange-request') !== requestId)
+                    return;
+            } catch (e) {
+                this._log(`arrange verify request check failed: ${e}`);
+                return;
+            }
+            const still = [];
+            const learned = [];
+            let grew = false;
+            matched.forEach((m, i) => {
+                if (!this._trackedWindows.has(m.window))
+                    return;
+                const eff = {...effective[i]};
+                try {
+                    const actual = m.window.get_frame_rect();
+                    if (actual.width > eff.width) {
+                        eff.width = actual.width;
+                        grew = true;
+                    }
+                    if (actual.height > eff.height) {
+                        eff.height = actual.height;
+                        grew = true;
+                    }
+                } catch (e) {
+                    this._log(`arrange verify frame rect unavailable: ${e}`);
+                }
+                still.push(m);
+                learned.push(eff);
+            });
+            if (!grew || still.length === 0)
+                return;
+            this._log(`arrange: window(s) grew past requested size, re-laying out (pass ${attempt + 1})`);
+            this._arrangePass(still, learned, workArea, requestId, attempt + 1);
+        });
     }
 
     _decodeSnapGrabOp(grabOp) {

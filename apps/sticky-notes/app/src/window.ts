@@ -163,9 +163,18 @@ export class Window extends Adw.ApplicationWindow {
       this.get_allocated_height() - this._text.get_allocated_height(),
     );
 
+    // The compositor enforces this window's minimum size (largely the
+    // headerbar buttons), which the chrome deltas above cannot see:
+    // the header/footer bars overlay the full-window text view, so
+    // they contribute ~0 to the allocation delta yet still force a
+    // minimum (measured live: a 144px request came back as a 206px
+    // window, overlapping its neighbour). Never report a size below
+    // the window's own minimum.
+    const [minimum] = this.get_preferred_size();
     return {
       width: Math.max(
         MIN_PX,
+        minimum?.width ?? 0,
         target_text_width +
           this._text.left_margin +
           this._text.right_margin +
@@ -173,6 +182,7 @@ export class Window extends Adw.ApplicationWindow {
       ),
       height: Math.max(
         MIN_PX,
+        minimum?.height ?? 0,
         text_height +
           this._text.top_margin +
           this._text.bottom_margin +

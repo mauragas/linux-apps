@@ -431,12 +431,19 @@ export function computeSnap(rect, options = {}) {
 // Pure layout engine behind "Arrange All Notes": given each open note's
 // natural (fit-text) size, the primary monitor's work area, and the snap
 // gap, produce one rect per note forming a single grid block centred in
-// the work area. Notes keep their natural size whenever the whole grid
-// fits; otherwise every note is scaled down uniformly (never below
-// ARRANGE_MIN_PX) until it fits — on-screen always wins over no-scroll.
-// If even minimum-size notes cannot all fit, the grid is clamped into
-// the work area (overlap tolerated) rather than spilling off-screen.
-// Returns [] on invalid input; never returns NaN geometry.
+// the work area. Every column count is tried and the fitting grid whose
+// bounding box occupies the least area wins — but among grids that use
+// BOTH axes (more than one column and more than one row), so notes
+// spread sideways and up/down as their sizes best fit together instead
+// of collapsing into a single wide row or a single tall column. Only
+// when no both-axes grid fits (including the two-note case, where every
+// grid is a strip) does a strip win, chosen by aspect closest to the
+// work area. Notes keep their natural size whenever
+// some grid fits; otherwise every note is scaled down uniformly (never
+// below ARRANGE_MIN_PX) until it fits — on-screen always wins over
+// no-scroll. If even minimum-size notes cannot all fit, the grid is
+// clamped into the work area (overlap tolerated) rather than spilling
+// off-screen. Returns [] on invalid input; never returns NaN geometry.
 export const ARRANGE_MIN_PX = 120;
 
 // Keep in sync with the default-note-width/height range minimum in
@@ -494,20 +501,42 @@ export function computeArrangeLayout(sizes, workArea, gap = 0) {
         };
     }
 
-    // Best fitting column count for a size list: fewest rows wins,
-    // then most columns (widest block). Null when nothing fits.
+    // Best fitting column count for a size list. Preferred pool: grids
+    // using both axes (1 < cols < n) — least bounding-box area wins
+    // (least wasted space: short notes beside tall ones waste a row's
+    // height, wide rows waste width), ties toward the block aspect
+    // closest to the work-area aspect, then fewer rows. If no
+    // both-axes grid fits, fall back to all fitting grids (strips
+    // included) ranked by aspect closeness to the work area, then
+    // area — for two notes that picks a row on a wide screen and a
+    // column on a portrait one. Null when nothing fits.
     function bestFit(list) {
-        let best = null;
+        const workAreaAspect = workArea.width / workArea.height;
+        const fits = [];
         for (let cols = 1; cols <= list.length; cols++) {
             const lay = layoutFor(list, cols);
             if (!lay.fits)
                 continue;
-            const rows = Math.ceil(list.length / cols);
-            if (!best || rows < best.rows
-                || (rows === best.rows && cols > best.cols))
-                best = {...lay, rows};
+            fits.push({
+                ...lay,
+                rows: Math.ceil(list.length / cols),
+                area: lay.totalW * lay.totalH,
+                aspectDistance: Math.abs(
+                    Math.log((lay.totalW / lay.totalH) / workAreaAspect)),
+            });
         }
-        return best;
+        if (fits.length === 0)
+            return null;
+        const bothAxes = fits.filter(f => f.cols > 1 && f.cols < list.length);
+        const byArea = (a, b) => a.area - b.area
+            || a.aspectDistance - b.aspectDistance
+            || a.rows - b.rows
+            || b.cols - a.cols;
+        const byAspect = (a, b) => a.aspectDistance - b.aspectDistance
+            || a.area - b.area
+            || a.rows - b.rows
+            || b.cols - a.cols;
+        return (bothAxes.length > 0 ? bothAxes.sort(byArea) : fits.sort(byAspect))[0];
     }
 
     let list = naturals;

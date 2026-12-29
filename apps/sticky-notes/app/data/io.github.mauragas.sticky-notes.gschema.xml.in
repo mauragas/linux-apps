@@ -43,5 +43,112 @@
 			<summary>Show all notes</summary>
 			<description>Whether to show the all notes window or note</description>
 		</key>
+		<key name="data-file-path" type="s">
+			<default>''</default>
+			<summary>Shared data file path</summary>
+			<description>Absolute path to the single JSON file holding all notes, settings, and (via the GNOME Shell extension) window positions. A folder path (an existing directory, or one ending in /) resolves to sticky-notes.json inside that folder. Empty means the default split storage: per-note files in the XDG data dir, settings in dconf, and positions in the extension state file. This key is the bootstrap pointer and is deliberately not stored inside the data file itself, so it can be set once after a reinstall to point at an existing backup file</description>
+		</key>
+		<!-- Internal: set by Preferences before pointing data-file-path at an
+		     existing file, cleared by the app at next startup. While set, the
+		     extension must not save window positions (the still-running app's
+		     pre-restart layout would overwrite the restore source's saved
+		     positions on shutdown). Not part of the settings snapshot. -->
+		<key name="data-file-switch-pending" type="b">
+			<default>false</default>
+			<summary>Data file switch pending restart</summary>
+			<description>Internal handshake: true while a switch to an existing data file awaits an app restart. The GNOME Shell extension suppresses position saves meanwhile; the app clears it at startup</description>
+		</key>
+		<key name="start-on-boot" type="b">
+			<default>false</default>
+			<summary>Start on boot</summary>
+			<description>Whether Sticky Notes starts automatically at login. The XDG autostart entry in ~/.config/autostart is authoritative; this setting mirrors the last state seen in Preferences</description>
+		</key>
+		<key name="default-note-width" type="i">
+			<range min="120" max="3840" />
+			<default>300</default>
+			<summary>New note default width</summary>
+			<description>The default width of a newly created sticky note</description>
+		</key>
+		<key name="default-note-height" type="i">
+			<range min="120" max="3840" />
+			<default>300</default>
+			<summary>New note default height</summary>
+			<description>The default height of a newly created sticky note</description>
+		</key>
+		<key name="font" type="s">
+			<default>''</default>
+			<summary>Note font</summary>
+			<description>Pango font description (e.g. &quot;Sans Bold 12&quot;) applied to note text. Empty means use the system default font</description>
+		</key>
+		<key name="snap-to-notes" type="b">
+			<default>true</default>
+			<summary>Snap notes together when dragging</summary>
+			<description>When a note is dragged or resized near another note or a screen edge, snap it into alignment and show alignment guides. Requires the GNOME Shell extension to take effect. Hold Ctrl during a drag to suspend snapping for that drag</description>
+		</key>
+		<!-- Range max must stay in sync with SNAP_GAP_MAX_PX in the extension's geometry.js and SNAP_GAP_MAX in app/src/preferences.ts -->
+		<key name="snap-gap" type="i">
+			<range min="0" max="64" />
+			<default>0</default>
+			<summary>Gap between snapped notes in pixels</summary>
+			<description>When a note tiles flush against another note, keep this many pixels between their edges. 0 means the edges touch exactly. Read by the GNOME Shell extension</description>
+		</key>
+		<!-- Arrange-all-notes request/echo handshake with the GNOME Shell
+		     extension: the app writes arrange-data (JSON [{title,width,height}])
+		     then bumps arrange-request; the extension lays the notes out and
+		     echoes the id in arrange-handled. No echo within ~1.5s means the
+		     extension is absent/disabled.
+		     Min note size for arranging (120) must stay in sync with the
+		     default-note-width/height range min above, the lower bound in
+		     app/src/preferences.ts, and ARRANGE_MIN_PX in geometry.js -->
+		<key name="arrange-request" type="i">
+			<default>0</default>
+			<summary>Arrange notes request counter</summary>
+			<description>Incremented by the app to ask the GNOME Shell extension to arrange all open notes. Read by the extension</description>
+		</key>
+		<key name="arrange-data" type="s">
+			<default>''</default>
+			<summary>Arrange notes payload</summary>
+			<description>JSON array of {title,width,height} natural sizes written by the app before bumping arrange-request. Read by the GNOME Shell extension</description>
+		</key>
+		<key name="arrange-handled" type="i">
+			<default>0</default>
+			<summary>Arrange notes handled counter</summary>
+			<description>Echoed by the GNOME Shell extension with the arrange-request id it last applied. Read by the app</description>
+		</key>
+		<key name="style-color-yellow" type="s">
+			<default>''</default>
+			<summary>Custom style 1 colors</summary>
+			<description>Custom colors for note style 1 as eight &quot;;&quot;-separated hex values (background, header, text, selection, link, dark background, dark header, dark text). Empty fields and an empty value use the built-in palette</description>
+		</key>
+		<key name="style-color-pink" type="s">
+			<default>''</default>
+			<summary>Custom style 2 colors</summary>
+			<description>Custom colors for note style 2 as eight &quot;;&quot;-separated hex values (background, header, text, selection, link, dark background, dark header, dark text). Empty fields and an empty value use the built-in palette</description>
+		</key>
+		<key name="style-color-green" type="s">
+			<default>''</default>
+			<summary>Custom style 3 colors</summary>
+			<description>Custom colors for note style 3 as eight &quot;;&quot;-separated hex values (background, header, text, selection, link, dark background, dark header, dark text). Empty fields and an empty value use the built-in palette</description>
+		</key>
+		<key name="style-color-purple" type="s">
+			<default>''</default>
+			<summary>Custom style 4 colors</summary>
+			<description>Custom colors for note style 4 as eight &quot;;&quot;-separated hex values (background, header, text, selection, link, dark background, dark header, dark text). Empty fields and an empty value use the built-in palette</description>
+		</key>
+		<key name="style-color-blue" type="s">
+			<default>''</default>
+			<summary>Custom style 5 colors</summary>
+			<description>Custom colors for note style 5 as eight &quot;;&quot;-separated hex values (background, header, text, selection, link, dark background, dark header, dark text). Empty fields and an empty value use the built-in palette</description>
+		</key>
+		<key name="style-color-gray" type="s">
+			<default>''</default>
+			<summary>Custom style 6 colors</summary>
+			<description>Custom colors for note style 6 as eight &quot;;&quot;-separated hex values (background, header, text, selection, link, dark background, dark header, dark text). Empty fields and an empty value use the built-in palette</description>
+		</key>
+		<key name="style-color-charcoal" type="s">
+			<default>''</default>
+			<summary>Custom style 7 colors</summary>
+			<description>Custom colors for note style 7 as eight &quot;;&quot;-separated hex values (background, header, text, selection, link, dark background, dark header, dark text). Empty fields and an empty value use the built-in palette</description>
+		</key>
 	</schema>
 </schemalist>

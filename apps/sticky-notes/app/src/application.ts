@@ -6,18 +6,37 @@ import Gtk from "gi://Gtk?version=4.0";
 import Gdk from "gi://Gdk?version=4.0";
 
 import { StickyNotes } from "./notes.js";
-import { Note, settings } from "./util.js";
+import { ensure_style_colors_provider, Note, settings } from "./util.js";
 import {
   delete_note as delete_note_from_store,
+  init_settings_persistence,
+  load_data_file_settings,
   load_notes,
   save_note,
   save_notes,
 } from "./store.js";
 import { Window } from "./window.js";
+import {
+  is_start_on_boot_enabled,
+  set_start_on_boot_enabled,
+  show_preferences_window,
+} from "./preferences.js";
 
 export class Application extends Adw.Application {
   private window: StickyNotes | null = null;
   private note_windows: Window[] = [];
+
+  // Deferred closed-note bookkeeping (see _schedule_note_closed):
+  // notes closed moments ago whose open=false decision is pending,
+  // whether the all-notes window is likewise pending its
+  // show-all-notes=false, the running batch timer, and the
+  // app-quit latch.
+  private _quitting = false;
+  private _arrange_poll_timer = 0;
+  private _pending_closed_notes = new Map<string, Note>();
+  private _all_notes_pending_close = false;
+  private _close_batch_timer = 0;
+  private _close_batch_count = 0;
 
   notes_list = Gio.ListStore.new(Note.$gtype) as Gio.ListStore<Note>;
 
@@ -43,12 +62,30 @@ export class Application extends Adw.Application {
     this.init_actions();
 
     try {
+      // Single-file mode: push the data file's settings snapshot into
+      // GSettings before anything reads it (notes included), then persist
+      // later changes back debounced. A missing file is seeded by
+      // load_notes from the split stores.
+      const snapshot_applied = load_data_file_settings();
+
       for (const note of load_notes()) {
         this.track_note(note);
         this.notes_list.append(note);
       }
 
       this.sort_notes();
+
+      init_settings_persistence();
+
+      // Restore autostart from the snapshot: the autostart file is
+      // authoritative at runtime, the snapshot only records the preference
+      // to re-apply (e.g. after a reinstall wiped ~/.config/autostart).
+      if (
+        snapshot_applied && settings.get_boolean("start-on-boot")
+        && !is_start_on_boot_enabled()
+      ) {
+        set_start_on_boot_enabled(true);
+      }
     } catch (error) {
       console.error(error);
     }
@@ -120,7 +157,88 @@ export class Application extends Adw.Application {
     return save_notes(array);
   }
 
+  // Window closes are not immediately recorded as open=false. A
+  // dash "Quit" (or app quit) closes every window in quick
+  // succession; marking each note closed as its window closes
+  // would lose the whole session, and the next launch would
+  // reopen nothing. Instead, closes are batched for a short
+  // window: if several windows close together, the app is quitting
+  // (app quit action / no windows left), or the batch otherwise
+  // represents a quit, the notes stay marked open and reopen —
+  // restored by the extension — on the next launch. A single
+  // deliberate close while the app keeps running is recorded
+  // open=false once the batch expires. Reopening a note within
+  // the batch window cancels its pending close.
+  private _arm_close_batch_timer() {
+    if (this._close_batch_timer) GLib.source_remove(this._close_batch_timer);
+    this._close_batch_timer = GLib.timeout_add(
+      GLib.PRIORITY_DEFAULT,
+      600,
+      () => {
+        this._close_batch_timer = 0;
+        this._resolve_pending_closed_notes();
+        return GLib.SOURCE_REMOVE;
+      },
+    );
+  }
+
+  private _schedule_note_closed(note: Note) {
+    if (!this._pending_closed_notes.has(note.uuid)) {
+      this._pending_closed_notes.set(note.uuid, note);
+      this._close_batch_count++;
+    }
+    this._arm_close_batch_timer();
+  }
+
+  private _schedule_all_notes_closed() {
+    if (!this._all_notes_pending_close) {
+      this._all_notes_pending_close = true;
+      this._close_batch_count++;
+    }
+    this._arm_close_batch_timer();
+  }
+
+  private _cancel_pending_closed(uuid: string) {
+    this._pending_closed_notes.delete(uuid);
+    if (this._pending_closed_notes.size === 0 && !this._all_notes_pending_close) {
+      if (this._close_batch_timer) {
+        GLib.source_remove(this._close_batch_timer);
+        this._close_batch_timer = 0;
+      }
+      this._close_batch_count = 0;
+    }
+  }
+
+  private _resolve_pending_closed_notes() {
+    const pending = [...this._pending_closed_notes.values()];
+    const batch = this._close_batch_count;
+    const all_notes_pending = this._all_notes_pending_close;
+    this._pending_closed_notes.clear();
+    this._all_notes_pending_close = false;
+    this._close_batch_count = 0;
+
+    const no_windows_left = this.note_windows.length === 0 && !this.window;
+    // Quit-like batch: leave open flags (and show-all-notes) as they
+    // are, so the next launch reopens everything that was open.
+    if (this._quitting || no_windows_left || batch >= 2) return;
+
+    for (const note of pending) note.open = false;
+    if (all_notes_pending) settings.set_boolean("show-all-notes", false);
+  }
+
   public vfunc_shutdown() {
+    // Pending closes are intentionally not resolved here: reaching
+    // shutdown means the app is quitting, so notes that were open
+    // stay marked open for the next launch (save() below persists
+    // their current in-memory flags).
+    if (this._close_batch_timer) {
+      GLib.source_remove(this._close_batch_timer);
+      this._close_batch_timer = 0;
+    }
+    if (this._arrange_poll_timer) {
+      GLib.source_remove(this._arrange_poll_timer);
+      this._arrange_poll_timer = 0;
+    }
     this.save();
 
     super.vfunc_shutdown();
@@ -192,8 +310,13 @@ export class Application extends Adw.Application {
       return action;
     };
 
-    add_action("quit", () => this.quit());
+    add_action("quit", () => {
+      this._quitting = true;
+      this.quit();
+    });
     add_action("about", () => this.show_about());
+    add_action("preferences", () => this.show_preferences());
+    add_action("arrange-notes", () => this.arrange_all_notes());
     add_action("new-note", () => this.new_note());
     add_action("cycle", () => this.cycle_linear());
     add_action("cycle-reverse", () => this.cycle_reverse());
@@ -236,6 +359,7 @@ export class Application extends Adw.Application {
 
     for (const [action_name, accel] of [
       ["app.quit", "<Primary>q"],
+      ["app.preferences", "<Primary>comma"],
       ["app.new-note", "<Primary>n"],
       ["app.all-notes", "<Primary>h"],
       ["app.save", "<Primary>s"],
@@ -317,6 +441,106 @@ export class Application extends Adw.Application {
     return this.cycle(true);
   }
 
+  show_preferences() {
+    show_preferences_window(this);
+  }
+
+  /**
+   * Ask the GNOME Shell extension to arrange all currently open
+   * notes into a centered grid on the primary monitor, each at its
+   * fit-text natural size. A Wayland client cannot move/resize
+   * windows to absolute rects itself, so this only measures natural
+   * sizes (`Window.natural_content_size`), hands them to the
+   * extension over GSettings (`arrange-data`, then the
+   * `arrange-request` counter it reacts to), and waits briefly for
+   * the extension to echo the id in `arrange-handled`. No echo
+   * means the extension is absent/disabled (app-only installs):
+   * tell the user instead of failing silently.
+   */
+  arrange_all_notes() {
+    if (this.note_windows.length === 0) return;
+
+    const entries: { title: string; width: number; height: number }[] = [];
+    // Store (modified) order, so the grid order is deterministic
+    // regardless of the order windows were opened in.
+    this.foreach_note((note) => {
+      const win = this.get_note_window(note.uuid);
+      if (!win) return;
+      const size = win.natural_content_size();
+      // Persist the target size now: close-request would rewrite it
+      // from the allocated size, but a quit-from-dash shutdown save
+      // must already carry the arranged size.
+      note.width = size.width;
+      note.height = size.height;
+      // Mirror the window-title binding in window.ts.
+      entries.push({
+        title: note.title ? note.title : _("Sticky Note"),
+        width: size.width,
+        height: size.height,
+      });
+    });
+    if (entries.length === 0) return;
+
+    let request_id: number;
+    try {
+      // Data first: the extension reacts to the request counter.
+      settings.set_string("arrange-data", JSON.stringify(entries));
+      request_id = settings.get_int("arrange-request") + 1;
+      settings.set_int("arrange-request", request_id);
+    } catch (error) {
+      console.error(error);
+      this.show_arrange_requires_extension_dialog();
+      return;
+    }
+
+    if (this._arrange_poll_timer) {
+      GLib.source_remove(this._arrange_poll_timer);
+      this._arrange_poll_timer = 0;
+    }
+    let attempts = 0;
+    this._arrange_poll_timer = GLib.timeout_add(
+      GLib.PRIORITY_DEFAULT,
+      100,
+      () => {
+        let handled = -1;
+        try {
+          handled = settings.get_int("arrange-handled");
+        } catch {
+          handled = -1;
+        }
+        if (handled === request_id) {
+          this._arrange_poll_timer = 0;
+          return GLib.SOURCE_REMOVE;
+        }
+        if (++attempts >= 15) {
+          this._arrange_poll_timer = 0;
+          this.show_arrange_requires_extension_dialog();
+          return GLib.SOURCE_REMOVE;
+        }
+        return GLib.SOURCE_CONTINUE;
+      },
+    );
+  }
+
+  private show_arrange_requires_extension_dialog() {
+    const parent =
+      this.get_active_window() ??
+      this.window ??
+      this.note_windows[0] ??
+      undefined;
+    const dialog = Adw.MessageDialog.new(
+      parent as Gtk.Window,
+      _("Arrange Requires the Extension"),
+      _(
+        "Arranging notes needs the GNOME Shell extension, which moves and resizes windows on your behalf. Install Sticky Notes with ./install.sh to get both the app and the extension.",
+      ),
+    );
+    dialog.add_response("ok", _("OK"));
+    dialog.set_default_response("ok");
+    dialog.set_close_response("ok");
+    dialog.present();
+  }
+
   show_about() {
     const aboutParams: Partial<Adw.AboutWindow.ConstructorProps> = {
       transient_for: this.active_window,
@@ -369,6 +593,7 @@ export class Application extends Adw.Application {
   }
 
   all_notes() {
+    this._all_notes_pending_close = false;
     if (!this.window) {
       this.window = new StickyNotes({
         application: this,
@@ -385,7 +610,7 @@ export class Application extends Adw.Application {
 
       this.window.connect("close-request", () => {
         this.window = null;
-        settings.set_boolean("show-all-notes", false);
+        this._schedule_all_notes_closed();
       });
 
       this.window.add_controller(this.new_controller());
@@ -412,6 +637,8 @@ export class Application extends Adw.Application {
 
     if (!note) return;
 
+    this._cancel_pending_closed(uuid);
+
     const note_window = this.note_windows.find((window) =>
       window.note.uuid === uuid
     );
@@ -431,9 +658,7 @@ export class Application extends Adw.Application {
     window.add_controller(this.new_controller());
 
     window.connect("close-request", () => {
-      if (!(this.note_windows.length === 1 && !this.window)) {
-        note.open = false;
-      }
+      this._schedule_note_closed(note);
 
       this.note_windows = this.note_windows.filter((win) => win !== window);
       this.window?.set_note_visible(note.uuid, false);
@@ -459,6 +684,7 @@ export class Application extends Adw.Application {
     }
     setColorScheme();
     settings.connect("changed::color-scheme", setColorScheme);
+    ensure_style_colors_provider();
   }
 }
 

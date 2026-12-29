@@ -27,6 +27,7 @@ LINK_ONLY=false
 INSTALL_APP=true
 INSTALL_EXTENSION=true
 APP_PREFIX="$HOME/.local"
+EXTENSION_LIVE_RELOADED=false
 
 usage() {
     cat <<EOF
@@ -135,6 +136,67 @@ install_app() {
     echo "Installed app binary: $APP_PREFIX/bin/io.github.mauragas.sticky-notes"
 }
 
+# PIDs of running Sticky Notes processes (the gjs launcher), matching
+# by cmdline so other tools that merely mention the app don't count.
+find_app_pids() {
+    local pid cmd
+    for pid in $(pgrep -f 'io\.github\.mauragas\.sticky-notes' 2>/dev/null || true); do
+        cmd="$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null || true)"
+        case "$cmd" in
+            *gjs*io.github.mauragas.sticky-notes*) echo "$pid" ;;
+        esac
+    done
+}
+
+APP_WAS_RUNNING=false
+APP_RESTARTED=false
+
+# Quit a running app instance and relaunch it, so the newly installed
+# code takes effect (a running GApplication would otherwise keep the
+# old code and merely be activated by new launches). Only relaunches
+# if it was running; never launches as root.
+restart_app() {
+    local bin="$APP_PREFIX/bin/io.github.mauragas.sticky-notes"
+    local pids
+    pids="$(find_app_pids)"
+
+    if (( EUID == 0 )); then
+        echo "Skipping Sticky Notes restart (running as root; restart it as your user)."
+        return 0
+    fi
+    if [[ -z "$pids" ]]; then
+        echo "Sticky Notes is not running; not launching it."
+        return 0
+    fi
+    APP_WAS_RUNNING=true
+
+    echo "Restarting Sticky Notes app ..."
+    # shellcheck disable=SC2086
+    kill $pids 2>/dev/null || true
+    local i pid alive
+    for i in $(seq 1 25); do
+        alive=false
+        for pid in $pids; do
+            kill -0 "$pid" 2>/dev/null && alive=true
+        done
+        [[ "$alive" == false ]] && break
+        sleep 0.2
+    done
+    if [[ "$alive" == true ]]; then
+        echo "Sticky Notes did not quit on SIGTERM; sending SIGKILL."
+        # shellcheck disable=SC2086
+        kill -9 $pids 2>/dev/null || true
+    fi
+
+    if [[ -n "${DISPLAY:-}" || -n "${WAYLAND_DISPLAY:-}" ]]; then
+        setsid "$bin" >/dev/null 2>&1 </dev/null &
+        APP_RESTARTED=true
+        echo "Relaunched $bin"
+    else
+        echo "No display found; not relaunching. Start it with: $bin"
+    fi
+}
+
 # --- Extension -------------------------------------------------------------
 
 find_extension_dirs_by_prefix() {
@@ -150,20 +212,11 @@ find_extension_dirs_by_prefix() {
     shopt -u nullglob
 }
 
-disable_extension_variants_by_prefix() {
-    local prefix="$1"
-    local candidate uuid
-
-    command -v gnome-extensions >/dev/null 2>&1 || return 0
-
-    while IFS= read -r candidate; do
-        [[ -n "$candidate" ]] || continue
-        uuid="$(basename "$candidate")"
-        if gnome-extensions disable "$uuid" >/dev/null 2>&1; then
-            echo "Disabled previous GNOME Shell extension $uuid"
-        fi
-    done < <(find_extension_dirs_by_prefix "$prefix")
-}
+# NOTE: never call `gnome-extensions disable` from this script.
+# Unloading an extension in the running shell crashed mutter
+# (meta_window_get_workspaces bail-out) on a live session. Previous
+# extension variants are only listed at the end of install_extension
+# for the user to disable/remove manually.
 
 queue_extension_enable_on_next_login() {
     if ! command -v gsettings >/dev/null 2>&1; then
@@ -199,8 +252,6 @@ install_extension() {
     echo "==> Installing GNOME Shell extension $UUID ..."
     mkdir -p "$(dirname "$DEST_DIR")"
 
-    disable_extension_variants_by_prefix "$UUID"
-
     if [[ -L "$LEGACY_DIR" ]]; then
         rm "$LEGACY_DIR"
         echo "Removed legacy extension symlink $LEGACY_DIR"
@@ -230,22 +281,36 @@ install_extension() {
         cp "$SRC_DIR/extension.js" "$DEST_DIR/extension.js"
         cp "$SRC_DIR/metadata.json" "$DEST_DIR/metadata.json"
         cp "$SRC_DIR/geometry.js" "$DEST_DIR/geometry.js"
+        cp "$SRC_DIR/datafile.js" "$DEST_DIR/datafile.js"
 
         echo "Installed extension files into $DEST_DIR"
     fi
 
+    # Do NOT disable+enable as a live "reload": unloading the
+    # extension in the running shell crashed mutter
+    # (meta_window_get_workspaces bail-out, session failed) on a
+    # live X11 session. Plain enable is safe: it loads the
+    # extension if the shell has discovered it and it is not loaded
+    # yet, and is a no-op when already enabled — in that case the
+    # updated code loads at the next GNOME Shell restart (see the
+    # closing message), which the user performs manually.
     local live_enable_succeeded=false
+    local was_active=false
 
     if command -v gnome-extensions >/dev/null 2>&1; then
-        if gnome-extensions enable "$UUID" >/dev/null 2>&1; then
-            echo "Enabled GNOME Shell extension $UUID"
+        if gnome-extensions show "$UUID" 2>/dev/null | grep -Eq 'State:[[:space:]]*ACTIVE'; then
+            was_active=true
+            echo "GNOME Shell extension $UUID is already enabled; the updated code will load when GNOME Shell restarts."
+        elif gnome-extensions enable "$UUID" >/dev/null 2>&1; then
+            echo "Enabled GNOME Shell extension $UUID in the running shell"
             live_enable_succeeded=true
+            EXTENSION_LIVE_RELOADED=true
         else
             echo "GNOME Shell has not discovered $UUID in the current session yet."
         fi
     fi
 
-    if [[ "$live_enable_succeeded" != true ]]; then
+    if [[ "$live_enable_succeeded" != true && "$was_active" != true ]]; then
         if queue_extension_enable_on_next_login; then
             echo "Queued $UUID to start automatically after the next GNOME Shell restart or login."
         fi
@@ -273,13 +338,19 @@ if [[ "$INSTALL_EXTENSION" == true ]]; then
     install_extension
 fi
 
-echo ""
+# Restart the app last, so a relaunched instance already sees the
+# reloaded extension.
 if [[ "$INSTALL_APP" == true ]]; then
+    restart_app
+fi
+
+echo ""
+if [[ "$INSTALL_APP" == true && "$APP_RESTARTED" != true ]]; then
     echo "Launch Sticky Notes from your applications menu."
     echo "(Binary: $APP_PREFIX/bin/io.github.mauragas.sticky-notes — make sure $APP_PREFIX/bin is in your PATH.)"
 fi
 
-if [[ "$INSTALL_EXTENSION" == true ]]; then
+if [[ "$INSTALL_EXTENSION" == true && "$EXTENSION_LIVE_RELOADED" != true ]]; then
     echo ""
     echo "Restart GNOME Shell to load the extension:"
     echo "  Wayland : log out and log back in, or test in a nested session:"

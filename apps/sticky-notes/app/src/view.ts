@@ -1,3 +1,4 @@
+import Gdk from "gi://Gdk?version=4.0";
 import GObject from "gi://GObject";
 import Gtk from "gi://Gtk?version=4.0";
 import Pango from "gi://Pango";
@@ -5,7 +6,34 @@ import Adw from "gi://Adw?version=1";
 
 import { find } from "linkifyjs";
 
-import { ITag, Note, Style } from "./util.js";
+import { font_css, ITag, Note, settings, Style } from "./util.js";
+
+// Process-wide provider applying the `font` setting to note text
+// views (see font_css in util.ts); registered lazily by the first
+// view and kept live via the setting's changed signal (empty font
+// loads empty CSS, i.e. the system default).
+let font_provider: Gtk.CssProvider | null = null;
+function ensure_note_font_provider() {
+  if (font_provider) return;
+  const display = Gdk.Display.get_default();
+  if (!display) return;
+
+  font_provider = new Gtk.CssProvider();
+  Gtk.StyleContext.add_provider_for_display(
+    display,
+    font_provider,
+    Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+  );
+  const apply = () => {
+    try {
+      font_provider!.load_from_data(font_css(settings.get_string("font")), -1);
+    } catch (error) {
+      console.error(error);
+    }
+  };
+  settings.connect("changed::font", apply);
+  apply();
+}
 
 // Live views registered for link-colour updates (see register_tags).
 const link_views = new Set<WeakRef<AbstractStickyNote>>();
@@ -79,6 +107,7 @@ class AbstractStickyNote extends Gtk.TextView {
   ) {
     super();
 
+    ensure_note_font_provider();
     this.style_manager = Adw.StyleManager.get_default();
 
     this.register_tags();

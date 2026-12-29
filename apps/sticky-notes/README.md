@@ -38,7 +38,7 @@ cd apps/sticky-notes
    (use `--prefix=DIR` for another prefix; make sure `$DIR/bin` is in
    your `PATH`),
 2. installs the extension files (`extension.js`, `metadata.json`,
-   `geometry.js`) into `~/.local/share/gnome-shell/extensions/sticky-notes`
+   `geometry.js`, `datafile.js`) into `~/.local/share/gnome-shell/extensions/sticky-notes`
    (also disabling/removing any legacy
    `sticky-notes-arranger@mauragas.github.io` and migrating its saved
    state), and enables it,
@@ -84,8 +84,16 @@ alone cannot restore positions on Wayland; only code running inside
 GNOME Shell (Mutter, via `Meta.Window.move_resize_frame`) can. The
 extension tracks Sticky Notes windows, saves their rect + monitor after
 1.5 s of inactivity (also on close/disable/logout) to
-`~/.local/state/gnome-shell/sticky-notes/window-state.json`, and restores
+`~/.local/state/gnome-shell/sticky-notes/window-state.json` — or, when a
+data file is configured (see "Single-file storage" below), into that
+file's `windowPositions` section instead — and restores
 them (relative to the monitor's work area) when the app reopens a note.
+A note with a saved position is kept hidden while its rect is
+reapplied, and starting notes are only faded in together once every
+one of them is in place — notes never flash at the compositor's
+default placement, jump afterwards, or pop in one by one. (Notes
+without a saved position, and windows that already existed when the
+extension was enabled mid-session, are shown at once as before.)
 Deleting that file is safe: positions are simply re-learned. Only
 individual note windows are tracked this way: the **All Notes** list
 window ("Sticky Notes") is deliberately left at the compositor's
@@ -112,10 +120,12 @@ only window positions fall back to the compositor's default placement.
 > snippets in plain text.
 
 Distributable extension zip (note `--extra-source`: `gnome-extensions
-pack` omits `geometry.js` by default, which would break the extension):
+pack` omits `geometry.js` and `datafile.js` by default, which would break
+the extension):
 
 ```bash
 gnome-extensions pack --extra-source=geometry.js \
+    --extra-source=datafile.js \
     --out-dir=/tmp/sticky-notes-pack .
 # install with: gnome-extensions install /tmp/sticky-notes-pack/sticky-notes.shell-extension.zip
 ```
@@ -127,18 +137,117 @@ Launch **Sticky Notes** from the applications menu. `-n` opens a new note,
 for autostart). Position saving (with the extension) is automatic —
 arrange your notes and stop moving them.
 
+### Snapping & alignment guides
+
+With the extension enabled, dragging (or resizing) a note near another note
+or a screen edge shows alignment guides while you drag — the note's
+top/bottom/sides/centres lining up with a neighbour's, a note tiling flush
+against a neighbour's edge, or a note centred with equal gaps between two
+neighbours (with the gap size labelled). Let go and the note snaps into
+that alignment; snapped positions are saved like any other placement.
+Hold **Ctrl** during a drag to suspend snapping for that drag and place the
+note freely. Preferences → Arrangement can turn snapping off and set the
+gap (in px) kept between notes tiled edge-to-edge (default 0: edges touch).
+Snapping considers only other notes on the same monitor and workspace,
+plus the monitor's work-area edges, and needs the extension — a Wayland
+client cannot read or set absolute window positions, so without the
+extension the Preferences → Arrangement rows have no effect.
+
+### Arranging all notes
+
+The note menu and the All Notes menu both have an **Arrange All Notes**
+item (under Preferences). It gathers every currently open note (closed
+notes stay closed) packed tightly together centred on the primary
+monitor, with the Preferences → Snap Gap spacing between notes.
+Notes are fitted into a grid centred on the monitor: every column
+count is tried and the fitting grid whose bounding box occupies the
+least area wins — among grids that use both axes, so notes spread
+sideways and up/down as their sizes best fit together instead of
+collapsing into a single row or column. Each note keeps its natural
+width, but is stretched vertically to its row's height (the tallest
+note in that row), so every row has a straight bottom edge and the
+next row touches it: there is no space between notes beyond the Snap
+Gap — a short note beside a tall one no longer leaves a notch of
+desktop showing under it (a free-form packing cannot promise that
+when the note below is wider than the short one). Each note is first
+sized to the smallest
+window that shows its full text without scrolling (short notes shrink
+to their longest line; long lines wrap at your default note width);
+the row stretch only ever makes a short note taller than that minimum,
+never narrower, so its text layout does not change.
+Notes always stay inside the screen: if the natural sizes do not all
+fit, they are scaled down uniformly (down to a 120px minimum) until
+the grid fits, so a very long note may scroll again rather than spill
+off-screen. Arranged notes never overlap when a fitting grid exists:
+sizes are floored at each window's own minimum size (the headerbar
+buttons alone force ~206px), and the extension re-checks the actual
+frame rects after moving and re-lays-out with the real sizes if the
+window manager enforced anything larger.
+
+Like snapping, arranging needs the GNOME Shell extension — only the
+extension can move and resize windows on Wayland. Without it (app-only
+install, or the extension disabled), Arrange All Notes shows a dialog
+saying so instead of silently doing nothing. Minimized notes and
+notes on other workspaces are left where they are. Arranged positions
+are saved like any other placement and restored on the next launch.
+As with position restore, notes sharing the same first line share a
+title and are matched to windows by that title, so their sizes may be
+swapped between them.
+
+### Single-file storage: backup & restore
+
+By default notes live in per-note files under
+`~/.local/share/io.github.mauragas.sticky-notes/notes/`, settings in dconf,
+and window positions in the extension's state file. **Preferences → Data**
+lets you instead point the app at one JSON file (any path, e.g. in a
+backup or synced directory — or simply pick the folder and let it use
+`sticky-notes.json` inside it): all notes (text, formatting, style, size,
+open state), all settings (colours, fonts, defaults, snapping…), and —
+with the extension — window positions and monitors are then stored in
+that single file, updated live as you work. The app owns the `notes` and
+`settings` sections and the extension owns `windowPositions`; both write
+atomically and preserve each other's sections.
+
+- **Backing up** is just copying/syncing that file. **Restoring** after a
+  reinstall or on a new machine: install Sticky Notes, open
+  Preferences → Data, set the path to the file, and restart when prompted —
+  notes, settings, start-on-boot, and (with the extension) window
+  positions/monitors come back from the file. The path itself is the one
+  setting kept in dconf (a fresh install cannot know where the file is
+  until you tell it); reinstalling normally does not wipe dconf, so
+  usually you only set it once ever.
+- Setting a path that does not exist yet creates it, seeded with your
+  current notes/settings and the extension's current positions. Setting
+  one that already holds a data file asks for confirmation (it replaces
+  the currently loaded notes/settings; the old copies are left untouched)
+  and restarts the app. **Clear** returns to the built-in split storage
+  and leaves the file untouched.
+- If the file becomes unreadable, it is never overwritten — the app falls
+  back to the built-in storage and says so in Preferences → Data, so the
+  file stays available for recovery. Fix or replace it, then restart.
+- Notes are plain text in the file, like the per-note files before. Edit
+  the file only while Sticky Notes is quit (running-app saves would
+  overwrite hand edits to the notes/settings sections), and do not run
+  two machines against one synced file at the same time — sections are
+  preserved, but concurrent edits are last-writer-wins.
+
 `STICKY_NOTES_DEBUG=1` in the GNOME Shell environment enables verbose
 extension logs.
 
 ## Privacy
 
-Everything stays on your machine: notes are stored only in
+Everything stays on your machine: by default notes are stored only in
 `~/.local/share/io.github.mauragas.sticky-notes/notes/`, and the
 extension's window-state file (see "Why an extension?" above) only in
-`~/.local/state/gnome-shell/sticky-notes/`. There is no network access,
-account, sync, or telemetry in either the app or the extension. Deleting
-either directory is safe; the app simply restarts with no notes /
-default window positions.
+`~/.local/state/gnome-shell/sticky-notes/`. If you configure a data file
+(Preferences → Data), notes, settings and positions are instead stored
+in that one plain-text JSON file at the path you chose — and in the
+built-in locations only as much as the fallback described there. There
+is no network access, account, sync, or telemetry in either the app or
+the extension. Deleting either directory is safe; the app simply
+restarts with no notes / default window positions (deleting a configured
+data file is likewise safe: it is recreated from the built-in storage on
+next launch if that still exists, otherwise empty).
 
 ## Uninstall
 
@@ -150,6 +259,9 @@ rm -rf ~/.local/share/gnome-shell/extensions/sticky-notes
 ninja -C apps/sticky-notes/app/_build uninstall
 rm -rf ~/.local/share/io.github.mauragas.sticky-notes   # optional: deletes your notes
 ```
+
+Uninstalling never touches a configured data file — delete it yourself
+if you no longer want the backup.
 
 ## Tests
 

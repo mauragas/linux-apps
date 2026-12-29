@@ -2,7 +2,7 @@ import GObject from "gi://GObject";
 import Gtk from "gi://Gtk?version=4.0";
 import Gdk from "gi://Gdk?version=4.0";
 
-import { Style, StyleNames, styles } from "./util.js";
+import { Style, styles } from "./util.js";
 
 let provider: Gtk.CssProvider | null = null;
 
@@ -11,11 +11,11 @@ class StyleButton extends Gtk.CheckButton {
 
   constructor(style: Style, group?: Gtk.CheckButton) {
     const style_name = Style[style];
-    const display_name = StyleNames.get(style)!;
 
+    // No tooltip naming the style (e.g. "Switch to Yellow style"):
+    // styles are customizable in Preferences > Colors, so a color
+    // name would stop matching what the button actually looks like.
     super({
-      // String.format is provided by pkg.initFormat() in the launcher.
-      tooltip_text: _("Switch to %s style").format(display_name),
       width_request: 44,
       height_request: 44,
       hexpand: true,

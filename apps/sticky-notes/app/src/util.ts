@@ -2,7 +2,9 @@ import Adw from "gi://Adw";
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
 import GObject from "gi://GObject";
+import Gdk from "gi://Gdk?version=4.0";
 import Gtk from "gi://Gtk?version=4.0";
+import Pango from "gi://Pango";
 
 export interface ITag {
   name: string;
@@ -34,16 +36,9 @@ export enum Style {
   window,
 }
 
-export const StyleNames = new Map([
-  [Style.yellow, _("Yellow")],
-  [Style.pink, _("Pink")],
-  [Style.green, _("Green")],
-  [Style.purple, _("Purple")],
-  [Style.blue, _("Blue")],
-  [Style.gray, _("Gray")],
-  [Style.charcoal, _("Charcoal")],
-  [Style.window, _("Window")],
-]);
+// Styles are presented to users by number ("Style 1", "Style 2", …),
+// not by color name: their colors are customizable in Preferences >
+// Colors, so a name like "Yellow" would stop describing the style.
 
 export const styles = Object.values(Style).filter(
   (style) => typeof style === "number",
@@ -55,8 +50,13 @@ export const settings = new Gio.Settings({
 
 const get_settings = () => ({
   DEFAULT_STYLE: settings.get_enum("default-style") as Style,
+  // Size remembered for the All Notes window itself (notes.ts
+  // rewrites these when that window closes) — not the new-note size.
   DEFAULT_WIDTH: settings.get_int("default-width"),
   DEFAULT_HEIGHT: settings.get_int("default-height"),
+  // Size of newly created notes, set in Preferences.
+  DEFAULT_NOTE_WIDTH: settings.get_int("default-note-width"),
+  DEFAULT_NOTE_HEIGHT: settings.get_int("default-note-height"),
   CONFIRM_DELETE: settings.get_boolean("confirm-delete"),
 });
 
@@ -69,16 +69,26 @@ settings.connect("changed", () => {
 export class Note extends GObject.Object {
   static readonly $gtype: GObject.GType<Note>;
 
-  v: 1;
-  uuid: string;
-  content: string;
-  title: string;
-  style: Style;
+  // `declare` is load-bearing here: these are GObject properties
+  // (see registerClass below). Without it, esbuild emits them as JS
+  // class fields, which define own data properties on instances
+  // that shadow the GObject accessors — assignments like
+  // `note.content = …` then bypass notify entirely, so the
+  // content→title binding never runs after construction (new notes
+  // kept title "" forever, their windows fell back to "Sticky Note",
+  // and the extension rightly refused to save/restore them) and the
+  // notify::modified/::open saves in Application.track_note never
+  // fired (persistence relied solely on the shutdown save).
+  declare v: 1;
+  declare uuid: string;
+  declare content: string;
+  declare title: string;
+  declare style: Style;
   private _tags: ITag[] = [];
-  modified: GLib.DateTime;
-  width: number;
-  height: number;
-  open: boolean;
+  declare modified: GLib.DateTime;
+  declare width: number;
+  declare height: number;
+  declare open: boolean;
 
   // Plain data, not a GObject property: nothing binds to it in the UI, and
   // views refresh from notify::modified (which every tag change goes
@@ -149,8 +159,8 @@ export class Note extends GObject.Object {
       style: SETTINGS.DEFAULT_STYLE,
       tags: [],
       modified: new Date(),
-      width: 300,
-      height: 300,
+      width: SETTINGS.DEFAULT_NOTE_WIDTH,
+      height: SETTINGS.DEFAULT_NOTE_HEIGHT,
       open: false,
     });
   }
@@ -216,11 +226,329 @@ GObject.registerClass({
 
 /** Swap the `style-<name>` CSS class on a widget for the given note style. */
 export const setStyleClass = (widget: Gtk.Widget, style: Style) => {
+  ensure_style_colors_provider();
   for (const cls of widget.get_css_classes()) {
     if (cls.startsWith("style-")) widget.remove_css_class(cls);
   }
   widget.add_css_class(`style-${Style[style]}`);
 };
+
+// ---------------------------------------------------------------------------
+// Note style colors (Preferences > Colors)
+//
+// Each fixed style (all but "window", which follows the system theme
+// by design) has editable colors mirroring colors.styl: light
+// bg/header/fg, shared ink/link (`ink` = card selection tint,
+// `link` = @link_color_<style>), and dark bg/header/fg. Custom
+// values are stored per style in the `style-color-<name>` setting
+// as the eight fields joined by ";" ("" per field = built-in
+// default, so untouched styles always follow the shipped palette).
+// The Preferences UI edits only the currently active mode's fields
+// (see preferences.ts): showing both palettes at once invited
+// editing the inactive mode's invisible fields, while collapsing
+// to one palette broke dark-mode harmony (pale light background in
+// dark mode). STYLE_COLOR_DEFAULTS must stay in sync with
+// app/data/stylus/colors.styl.
+
+export interface StyleColors {
+  bg: string;
+  header: string;
+  fg: string;
+  ink: string;
+  link: string;
+  bg_dark: string;
+  header_dark: string;
+  fg_dark: string;
+}
+
+export const STYLE_COLOR_FIELDS = [
+  "bg",
+  "header",
+  "fg",
+  "ink",
+  "link",
+  "bg_dark",
+  "header_dark",
+  "fg_dark",
+] as const;
+
+export const customizable_styles = styles.filter(
+  (style) => style !== Style.window,
+);
+
+export const STYLE_COLOR_DEFAULTS: Map<Style, StyleColors> = new Map([
+  [Style.yellow, {
+    bg: "#fff6cb", header: "#ffee92", fg: "#000000", ink: "#000000",
+    link: "#3f00ff", bg_dark: "#7c7348", header_dark: "#7c6b0f", fg_dark: "#ffffff",
+  }],
+  [Style.pink, {
+    bg: "#ffe3f1", header: "#ffc5e1", fg: "#000000", ink: "#007041",
+    link: "#3f00ff", bg_dark: "#7c606e", header_dark: "#7c425e", fg_dark: "#ffffff",
+  }],
+  [Style.green, {
+    bg: "#e7f6e4", header: "#d1ebcb", fg: "#000000", ink: "#8907c8",
+    link: "#3f00ff", bg_dark: "#647361", header_dark: "#4e6848", fg_dark: "#ffffff",
+  }],
+  [Style.purple, {
+    bg: "#f2e5ff", header: "#e2d0f5", fg: "#000000", ink: "#016681",
+    link: "#3f00ff", bg_dark: "#6f627c", header_dark: "#5f4d72", fg_dark: "#ffffff",
+  }],
+  [Style.blue, {
+    bg: "#e7f3ff", header: "#cce7ff", fg: "#000000", ink: "#f14e00",
+    link: "#3f00ff", bg_dark: "#64707c", header_dark: "#49647c", fg_dark: "#ffffff",
+  }],
+  [Style.gray, {
+    bg: "#edebe9", header: "#dddad8", fg: "#000000", ink: "#302821",
+    link: "#3f00ff", bg_dark: "#6a6866", header_dark: "#5a5755", fg_dark: "#ffffff",
+  }],
+  [Style.charcoal, {
+    bg: "#5e5e5e", header: "#3f3d3c", fg: "#ffffff", ink: "#ffffff",
+    link: "#b4faff", bg_dark: "#5e5e5e", header_dark: "#3f3d3c", fg_dark: "#ffffff",
+  }],
+]);
+
+export const style_color_key = (style: Style) =>
+  `style-color-${Style[style]}`;
+
+/**
+ * Effective colors for one style: stored custom values over defaults.
+ * Eight-field values are distinct light/dark palettes. A legacy
+ * five-field value (from the brief single-palette UI) was written
+ * intending both modes, so its light fields mirror into the dark
+ * ones. Empty stored value keeps the built-in defaults.
+ */
+export function parse_style_colors(value: string, style: Style): StyleColors {
+  const defaults = STYLE_COLOR_DEFAULTS.get(style)!;
+  const parts = value.split(";");
+  const result = { ...defaults };
+  STYLE_COLOR_FIELDS.forEach((field, i) => {
+    const custom = parts[i]?.trim();
+    if (custom) result[field] = custom;
+  });
+  if (value.trim() && parts.length === 5) {
+    result.bg_dark = result.bg;
+    result.header_dark = result.header;
+    result.fg_dark = result.fg;
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
+// Settings snapshot for the single-file data store (see store.ts)
+//
+// The portable user configuration persisted inside the shared JSON file.
+// Deliberately EXCLUDED: `data-file-path` (the bootstrap pointer to the file
+// itself; it must live in dconf so it can be set once after a reinstall) and
+// the arrange RPC keys (`arrange-request`/`arrange-data`/`arrange-handled`,
+// transient app<->extension handshake state that must never be persisted to
+// a possibly-synced file). `start-on-boot` is included as a snapshot value
+// only: the XDG autostart file remains authoritative at runtime, and the
+// snapshot is re-applied to it once at startup in file mode
+// (see application.ts).
+
+export type SettingsSnapshotValue = string | number | boolean;
+export type SettingsSnapshot = Record<string, SettingsSnapshotValue>;
+
+const SNAPSHOT_BOOL_KEYS = [
+  "confirm-delete",
+  "snap-to-notes",
+  "show-all-notes",
+  "start-on-boot",
+] as const;
+const SNAPSHOT_INT_KEYS = [
+  "color-scheme",
+  "default-height",
+  "default-note-height",
+  "default-note-width",
+  "default-width",
+  "snap-gap",
+] as const;
+const SNAPSHOT_STRING_KEYS = [
+  "font",
+  ...customizable_styles.map((style) => style_color_key(style)),
+] as const;
+
+export const SETTINGS_SNAPSHOT_KEYS: string[] = [
+  ...SNAPSHOT_BOOL_KEYS,
+  ...SNAPSHOT_INT_KEYS,
+  ...SNAPSHOT_STRING_KEYS,
+  "default-style",
+];
+
+/** Current portable configuration, as stored in the shared data file. */
+export function collect_settings_snapshot(): SettingsSnapshot {
+  const snapshot: SettingsSnapshot = {};
+  for (const key of SNAPSHOT_BOOL_KEYS) {
+    try {
+      snapshot[key] = settings.get_boolean(key);
+    } catch (error) {
+      console.error(`collect_settings_snapshot: ${key}: ${error}`);
+    }
+  }
+  for (const key of SNAPSHOT_INT_KEYS) {
+    try {
+      snapshot[key] = settings.get_int(key);
+    } catch (error) {
+      console.error(`collect_settings_snapshot: ${key}: ${error}`);
+    }
+  }
+  for (const key of SNAPSHOT_STRING_KEYS) {
+    try {
+      snapshot[key] = settings.get_string(key);
+    } catch (error) {
+      console.error(`collect_settings_snapshot: ${key}: ${error}`);
+    }
+  }
+  try {
+    snapshot["default-style"] = Style[
+      settings.get_enum("default-style") as Style
+    ];
+  } catch (error) {
+    console.error(`collect_settings_snapshot: default-style: ${error}`);
+  }
+  return snapshot;
+}
+
+/**
+ * Push a snapshot read from the shared data file into GSettings. Only known
+ * keys with correctly-typed values are applied (unknown/future keys are
+ * ignored for forward compatibility); everything else keeps its current
+ * dconf value. Existing `changed::` listeners (SETTINGS cache, color
+ * scheme, style colors, font) pick the values up automatically.
+ */
+export function apply_settings_snapshot(
+  snapshot: Record<string, unknown>,
+): void {
+  for (const key of SNAPSHOT_BOOL_KEYS) {
+    const value = snapshot[key];
+    if (typeof value !== "boolean") continue;
+    try {
+      settings.set_boolean(key, value);
+    } catch (error) {
+      console.error(`apply_settings_snapshot: ${key}: ${error}`);
+    }
+  }
+  for (const key of SNAPSHOT_INT_KEYS) {
+    const value = snapshot[key];
+    if (typeof value !== "number" || !Number.isFinite(value)) continue;
+    try {
+      settings.set_int(key, Math.round(value));
+    } catch (error) {
+      console.error(`apply_settings_snapshot: ${key}: ${error}`);
+    }
+  }
+  for (const key of SNAPSHOT_STRING_KEYS) {
+    const value = snapshot[key];
+    if (typeof value !== "string") continue;
+    try {
+      settings.set_string(key, value);
+    } catch (error) {
+      console.error(`apply_settings_snapshot: ${key}: ${error}`);
+    }
+  }
+  const defaultStyle = snapshot["default-style"];
+  if (typeof defaultStyle === "string") {
+    const style = (Style as unknown as Record<string, unknown>)[
+      defaultStyle
+    ];
+    if (typeof style === "number" && styles.includes(style as Style)) {
+      try {
+        settings.set_enum("default-style", style as Style);
+      } catch (error) {
+        console.error(`apply_settings_snapshot: default-style: ${error}`);
+      }
+    }
+  }
+}
+
+/** Effective colors for every customizable style, keyed by style name. */
+export function resolve_style_colors(): Map<string, StyleColors> {
+  const palette = new Map<string, StyleColors>();
+  for (const style of customizable_styles) {
+    let stored = "";
+    try {
+      stored = settings.get_string(style_color_key(style));
+    } catch {
+      stored = "";
+    }
+    palette.set(Style[style], parse_style_colors(stored, style));
+  }
+  return palette;
+}
+
+/**
+ * Override CSS for customized style colors, mirroring the selectors
+ * generated from colors.styl (window paint, card paint, style
+ * selector buttons, link @define-colors). `dark` selects the dark
+ * palette fields; the style-selector buttons always use the light
+ * header/fg, matching style-selector.styl.
+ */
+export function style_colors_css(
+  palette: Map<string, StyleColors>,
+  dark: boolean,
+): string {
+  const rules: string[] = [];
+  for (const [name, colors] of palette) {
+    const bg = dark ? colors.bg_dark : colors.bg;
+    const fg = dark ? colors.fg_dark : colors.fg;
+    const header = dark ? colors.header_dark : colors.header;
+    rules.push(
+      `toolbarview.note-window.style-${name} { background-color: ${bg}; }`,
+      `toolbarview.note-window.style-${name} .text-view, toolbarview.note-window.style-${name} .bottom-bar, toolbarview.note-window.style-${name} popover > arrow, toolbarview.note-window.style-${name} popover > contents { color: ${fg}; background-color: ${bg}; }`,
+      `toolbarview.note-window.style-${name} .top-bar { color: ${fg}; background-color: ${header}; }`,
+      `toolbarview.note-window.style-${name}:backdrop { background-color: ${bg}; }`,
+      `toolbarview.note-window.style-${name}:backdrop .text-view, toolbarview.note-window.style-${name}:backdrop .text-view > text, toolbarview.note-window.style-${name}:backdrop .bottom-bar, toolbarview.note-window.style-${name}:backdrop popover > arrow, toolbarview.note-window.style-${name}:backdrop popover > contents { color: ${fg}; background-color: ${bg}; }`,
+      `toolbarview.note-window.style-${name}:backdrop .top-bar { color: ${fg}; background-color: ${header}; }`,
+      `.note-card.style-${name} { background-color: ${bg}; color: ${fg}; }`,
+      `.note-card.style-${name}:backdrop { background-color: ${bg}; color: ${fg}; }`,
+      `.note-card.style-${name}:backdrop .card-text-view > text { background-color: transparent; }`,
+      `.note-card.style-${name} selection:focus-within { background-color: alpha(${colors.ink}, 0.3); }`,
+      `styleselector checkbutton.style-${name} { background-color: ${colors.header}; color: ${colors.fg}; }`,
+      `@define-color link_color_${name} ${colors.link};`,
+    );
+  }
+  return rules.join("\n");
+}
+
+let style_colors_provider: Gtk.CssProvider | null = null;
+
+/**
+ * Register the process-wide override provider for customized style
+ * colors (above the built-in style.css/style-dark.css that
+ * Adw.Application auto-loads) and keep it in sync with the settings
+ * and the light/dark mode. Idempotent; deferred until a display
+ * exists.
+ */
+export function ensure_style_colors_provider() {
+  if (style_colors_provider) return;
+  const display = Gdk.Display.get_default();
+  if (!display) return;
+
+  style_colors_provider = new Gtk.CssProvider();
+  Gtk.StyleContext.add_provider_for_display(
+    display,
+    style_colors_provider,
+    Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1,
+  );
+  const apply = () => {
+    try {
+      style_colors_provider!.load_from_data(
+        style_colors_css(
+          resolve_style_colors(),
+          Adw.StyleManager.get_default().dark,
+        ),
+        -1,
+      );
+    } catch (error) {
+      console.error(error);
+    }
+  };
+  for (const style of customizable_styles) {
+    settings.connect(`changed::${style_color_key(style)}`, apply);
+  }
+  Adw.StyleManager.get_default().connect("notify::dark", apply);
+  apply();
+}
 
 export const confirm_delete = (window: Gtk.Window, cb: () => void) => {
   if (SETTINGS.CONFIRM_DELETE) {
@@ -246,4 +574,41 @@ export const confirm_delete = (window: Gtk.Window, cb: () => void) => {
   } else {
     cb();
   }
+};
+
+/**
+ * CSS applying the `font` setting (a Pango font description, empty
+ * for the system default) to note text views. The description is
+ * decomposed into family/size/weight/style CSS properties; a Pango
+ * description is not valid CSS `font` shorthand ("Sans Bold 12"
+ * would misparse), so it must not be interpolated verbatim.
+ */
+export const font_css = (font: string) => {
+  if (!font.trim()) return "";
+
+  const desc = Pango.FontDescription.from_string(font);
+  const rules: string[] = [];
+
+  const family = desc.get_family();
+  if (family) {
+    rules.push(`font-family: '${family.replace(/'/g, "\\'")}';`);
+  }
+  const size = desc.get_size();
+  if (size > 0) {
+    rules.push(
+      `font-size: ${size / Pango.SCALE}${desc.get_size_is_absolute() ? "px" : "pt"};`,
+    );
+  }
+  const weight = desc.get_weight();
+  if (weight !== Pango.Weight.NORMAL) {
+    rules.push(`font-weight: ${weight};`);
+  }
+  if (desc.get_style() === Pango.Style.ITALIC) {
+    rules.push("font-style: italic;");
+  } else if (desc.get_style() === Pango.Style.OBLIQUE) {
+    rules.push("font-style: oblique;");
+  }
+
+  if (!rules.length) return "";
+  return `.text-view, .card-text-view { ${rules.join(" ")} }`;
 };

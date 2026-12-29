@@ -439,21 +439,28 @@ class HidppDevice:
     def parse_battery(params):
         """Unified Battery (0x1004) GetStatus response.
 
-        Format: [discharge %, level code, status, ...]. Status byte:
-        0 discharging, 1 recharging, 2 almost full, 3 full,
-        4 slow recharge.
+        Format: [state of charge %, level bits, charging status,
+        external power, ...]. Charging status byte (params[2]):
+        0 discharging, 1 recharging, 2 slow recharge, 3 full,
+        4 not charging (error). Same mapping as the kernel's
+        hidpp20_unifiedbattery_map_status().
         """
         level = params[0] if params else None
         status_byte = params[2] if len(params) > 2 else None
         state = {
-            0: "discharging", 1: "recharging", 2: "almost full",
-            3: "full", 4: "slow recharge",
+            0: "discharging", 1: "recharging", 2: "slow recharge",
+            3: "full", 4: "not charging",
         }.get(status_byte, "unknown")
         return {"level": level, "status": state}
 
     def battery(self):
+        # Function 1 is GetStatus. Function 0 is GetCapabilities, whose
+        # response is [supported-level bitmask, flags, 0, ...] — on the
+        # MX Master 3S that bitmask is 0x0F, which as a percentage reads
+        # as a permanently stuck "15%" with a padding-zero status byte.
+        # (The kernel driver likewise uses func 0x10 for GetStatus.)
         idx, _ = self.feature_index(F_UNIFIED_BATTERY)
-        return self.parse_battery(self.call(idx, 0))
+        return self.parse_battery(self.call(idx, 1))
 
     # DPI (0x2201): 0 count, 1 list, 2 get, 3 set
     def dpi_list(self, sensor=0):

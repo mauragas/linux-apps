@@ -91,6 +91,24 @@ def action_summary(action):
     return "Factory default"
 
 
+def make_spin_button(minimum, maximum, step, width_chars, digits=0):
+    """Spin button whose entry is pinned to `width_chars` characters.
+
+    The width is the widest formatted value the range can show (plus
+    the sign/decimal separator), and max_width_chars pins it there, so
+    the text never clips when the value gains a digit and the -/+
+    columns line up across rows instead of jumping with the value.
+    Centering the text keeps shorter values (20 vs 255, 1.00 vs 0.40)
+    from sitting at the left edge with dead space after them.
+    """
+    spin = Gtk.SpinButton.new_with_range(minimum, maximum, step)
+    spin.set_digits(digits)
+    spin.set_width_chars(width_chars)
+    spin.set_max_width_chars(width_chars)
+    spin.set_alignment(0.5)
+    return spin
+
+
 # GDK keyval -> our kernel key name (fallback when the raw keycode path
 # is unavailable). Built from whatever this GDK version provides.
 def _gdk_keyval_map():
@@ -251,22 +269,46 @@ class MouseMap(Gtk.DrawingArea):
     """
 
     SVG_W, SVG_H = 78.0, 117.73977
-    # SVG button elements in CID order: button0..6 = Left, Right,
-    # Middle, Back, Forward, Gesture,
-    # SmartShift. Thumbwheel zones cover the track to the right of
-    # the Forward/Back pills (upper = thumb_right,
-    # lower = thumb_left). Rects are in source viewBox units,
-    # enlarged a bit for thin side buttons.
-    BUTTON_RECTS = {
-        "left": (23, 1, 21, 46),
-        "right": (44, 1, 38, 50),
-        "middle": (38, 13, 18, 25),
-        "smartshift": (43, 41, 8, 12),
-        "forward": (21, 44, 15, 14),
-        "back": (21, 58, 15, 14),
-        "thumb_right": (29, 35, 10, 16),
-        "thumb_left": (32, 51, 10, 17),
-        "gesture": (6, 57, 15, 14),
+    # Element bounding boxes in viewBox units, derived from the SVG
+    # artwork itself (each button element's geometry with the Device
+    # layer transform, translate(-2.0025,-191.10823) scale(1.05),
+    # applied), verified against rendered captures:
+    #   button0 Left plate   (24.84, 3.68, 23.10, 44.20)
+    #   button1 Right plate  (47.94, 5.62, 22.87, 41.58)
+    #   button2 wheel        (44.54, 17.60, 7.56, 16.06)
+    #   button6 SmartShift   (46.20, 43.46, 4.23, 7.56)
+    #   button4 Forward pill (19.11, 47.01, 1.45, 9.41)
+    #   button3 Back pill    (19.14, 58.01, 1.45, 9.40)
+    #   button5 Gesture pill (6.51, 61.85, 1.80, 6.69)  (tilted ~6 deg)
+    #   #hwheel thumb slot   (21.60, 48.80, 3.60, 16.80), split at
+    #   y=57.2: upper half = thumb_right, lower = thumb_left.
+    # HIGHLIGHT_RECTS (x, y, w, h, corner radius) hug those boxes:
+    # a small pad for the thin pills/wheel, a slight inset for the
+    # click plates so the blue stays on the plate. HIT_RECTS are the
+    # same boxes enlarged for clicking (the pills are only ~4px wide
+    # on screen); _hit checks smallest first, so a pill/wheel/track
+    # hit wins over the plate underneath it.
+    HIGHLIGHT_RECTS = {
+        "left": (25.54, 4.38, 21.70, 42.80, 3.0),
+        "right": (48.64, 6.82, 21.47, 39.68, 4.0),
+        "middle": (43.64, 16.70, 9.36, 17.86, 2.2),
+        "smartshift": (45.10, 42.36, 6.43, 9.76, 2.4),
+        "forward": (17.91, 45.96, 3.85, 11.51, 1.9),
+        "back": (17.94, 56.96, 3.85, 11.50, 1.9),
+        "gesture": (5.11, 60.80, 4.60, 8.79, 2.3),
+        "thumb_right": (20.70, 47.90, 5.40, 9.30, 2.2),
+        "thumb_left": (20.70, 57.20, 5.40, 9.30, 2.2),
+    }
+    HIT_RECTS = {
+        "left": (23.64, 2.48, 25.50, 46.60),
+        "right": (46.74, 4.42, 25.27, 44.00),
+        "middle": (42.84, 15.90, 10.96, 19.46),
+        "smartshift": (44.50, 41.76, 7.63, 10.96),
+        "forward": (17.31, 45.81, 5.60, 11.90),
+        "back": (17.34, 56.81, 5.60, 11.90),
+        "gesture": (4.91, 60.35, 5.00, 9.80),
+        "thumb_right": (20.40, 47.60, 6.00, 9.60),
+        "thumb_left": (20.40, 57.20, 6.00, 9.60),
     }
 
     def __init__(self):
@@ -314,10 +356,10 @@ class MouseMap(Gtk.DrawingArea):
             return None
         s, dx, dy = self._transform(w, h)
         sx, sy = (x - dx) / s, (y - dy) / s
-        # SVG button bboxes overlap (wheel sits inside the click plates'
-        # bounding boxes); smallest-first gives the wheel/thumb priority.
+        # Hit rects overlap (wheel/pills/track sit inside the click
+        # plates' bounding boxes); smallest-first gives them priority.
         for name, (rx, ry, rw, rh) in sorted(
-                self.BUTTON_RECTS.items(), key=lambda kv: kv[1][2] * kv[1][3]):
+                self.HIT_RECTS.items(), key=lambda kv: kv[1][2] * kv[1][3]):
             if rx <= sx <= rx + rw and ry <= sy <= ry + rh:
                 return name
         return None
@@ -335,6 +377,10 @@ class MouseMap(Gtk.DrawingArea):
         self.queue_draw()
 
     def _rr(self, ctx, x, y, w, h, r):
+        # A radius wider than half the smaller side would make the
+        # corner arcs cross (thin pills/SmartShift are only a few
+        # units wide), so clamp it.
+        r = min(r, w / 2.0, h / 2.0)
         ctx.new_path()
         ctx.arc(x + r, y + r, r, 3.14159, 4.71239)
         ctx.arc(x + w - r, y + r, r, 4.71239, 6.28319)
@@ -349,29 +395,88 @@ class MouseMap(Gtk.DrawingArea):
         ctx.save()
         ctx.translate(dx, dy)
         ctx.scale(s, s)
+        # Current librsvg API (render_cairo_sub is deprecated). The
+        # artwork file contains only the #Device group, so rendering
+        # the whole document is equivalent (see _render_document).
+        self._render_document(ctx)
+        ctx.restore()
+        self._draw_highlight(ctx, w, h, s, dx, dy)
+
+    def _viewport(self):
+        viewport = self._rsvg.Rectangle()
+        viewport.x, viewport.y = 0, 0
+        viewport.width, viewport.height = self.SVG_W, self.SVG_H
+        return viewport
+
+    def _render_document(self, ctx):
         if hasattr(self._handle, "render_document"):
-            # Current librsvg API (render_cairo_sub is deprecated).
-            # The artwork file contains only the #Device group, so
-            # rendering the whole document is equivalent.
-            viewport = self._rsvg.Rectangle()
-            viewport.x, viewport.y = 0, 0
-            viewport.width, viewport.height = self.SVG_W, self.SVG_H
-            self._handle.render_document(ctx, viewport)
+            self._handle.render_document(ctx, self._viewport())
         else:  # very old librsvg without render_document
             import warnings
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", DeprecationWarning)
                 self._handle.render_cairo_sub(ctx, "#Device")
-        ctx.restore()
-        rect = self.BUTTON_RECTS.get(self.selected)
-        if rect:
-            rx, ry, rw, rh = rect
+
+    def _silhouette_surface(self, w, h, s, dx, dy):
+        """Device-size surface holding just the artwork's alpha, so
+        highlight corners that overshoot a curved edge (plate tops,
+        the Gesture pill on the rim) can be clipped to the mouse
+        shape instead of painting blue onto the background. Cached
+        per allocation size; None if pycairo is unavailable."""
+        key = (w, h, round(s, 4), round(dx, 2), round(dy, 2))
+        cached = getattr(self, "_silhouette_cache", None)
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        try:
+            import cairo
+            surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+            mctx = cairo.Context(surf)
+            mctx.translate(dx, dy)
+            mctx.scale(s, s)
+            self._render_document(mctx)
+        except Exception:
+            log.exception("failed to render highlight silhouette")
+            return None
+        self._silhouette_cache = (key, surf)
+        return surf
+
+    def _draw_highlight(self, ctx, w, h, s, dx, dy):
+        entry = self.HIGHLIGHT_RECTS.get(self.selected)
+        if not entry:
+            return
+        rx, ry, rw, rh, radius = entry
+        x, y = dx + rx * s, dy + ry * s
+        width, height = rw * s, rh * s
+        radius *= s
+        mask = self._silhouette_surface(w, h, s, dx, dy)
+        if mask is None:
             ctx.set_source_rgba(0.35, 0.65, 1.0, 0.22)
-            self._rr(ctx, dx + rx * s, dy + ry * s, rw * s, rh * s, 8)
+            self._rr(ctx, x, y, width, height, radius)
             ctx.fill()
             ctx.set_source_rgb(0.35, 0.65, 1.0)
             ctx.set_line_width(2)
             ctx.stroke()
+            return
+        # Paint fill (then stroke) on an offscreen surface and keep
+        # only the part inside the artwork silhouette (DEST_IN with
+        # the silhouette as source), then composite it over the map.
+        import cairo
+        for stroke in (False, True):
+            tmp = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+            tctx = cairo.Context(tmp)
+            self._rr(tctx, x, y, width, height, radius)
+            if stroke:
+                tctx.set_source_rgb(0.35, 0.65, 1.0)
+                tctx.set_line_width(2)
+                tctx.stroke()
+            else:
+                tctx.set_source_rgba(0.35, 0.65, 1.0, 0.22)
+                tctx.fill()
+            tctx.set_operator(cairo.OPERATOR_DEST_IN)
+            tctx.set_source_surface(mask, 0, 0)
+            tctx.paint()
+            ctx.set_source_surface(tmp, 0, 0)
+            ctx.paint()
 
 
 class ActionEditorDialog(Adw.Dialog):
@@ -463,7 +568,8 @@ class ActionEditorDialog(Adw.Dialog):
             ["Vertical wheel", "Horizontal wheel"])
         self._axis_combo.set_selected(
             1 if (action or {}).get("axis") == "hwheel" else 0)
-        self._scroll_steps = Gtk.SpinButton.new_with_range(-10, 10, 1)
+        # "-10" is the widest value: 3 chars including the sign.
+        self._scroll_steps = make_spin_button(-10, 10, 1, width_chars=3)
         self._scroll_steps.set_value((action or {}).get("steps", 1) or 1)
         scroll_row = Adw.ActionRow(title="Scroll axis / steps")
         scroll_row.add_suffix(self._axis_combo)
@@ -471,7 +577,7 @@ class ActionEditorDialog(Adw.Dialog):
         self._scroll_row = scroll_row
 
         # dpi
-        self._dpi_spin = Gtk.SpinButton.new_with_range(50, 10000, 50)
+        self._dpi_spin = make_spin_button(50, 10000, 50, width_chars=5)
         self._dpi_spin.set_value((action or {}).get("dpi", 1000))
         dpi_row = Adw.ActionRow(title="DPI value")
         dpi_row.add_suffix(self._dpi_spin)
@@ -694,15 +800,21 @@ class MainWindow(Adw.ApplicationWindow):
         right.set_margin_end(8)
 
         dpi_group = Adw.PreferencesGroup(title="Sensitivity")
-        self._dpi_spin = Gtk.SpinButton.new_with_range(50, 10000, 50)
+        # All main-window spin buttons share width_chars=5 (the widest
+        # value any of them can show is DPI's "10000"), so their -/+
+        # buttons form aligned columns across the groups.
+        self._dpi_spin = make_spin_button(50, 10000, 50, width_chars=5)
         self._dpi_spin.set_value(self.config["dpi"])
         self._dpi_spin.connect("value-changed", self._on_dpi_changed)
         dpi_row = Adw.ActionRow(title="DPI")
         dpi_row.add_suffix(self._dpi_spin)
         dpi_group.add(dpi_row)
         self._cycle_entry = Gtk.Entry()
+        # Sized to its content (the shipped list is 26 chars); without
+        # hexpand it no longer stretches to fill the row, squeezing the
+        # row title and leaving dead space after the text. Longer
+        # lists added by hand simply scroll inside the entry.
         self._cycle_entry.set_width_chars(26)
-        self._cycle_entry.set_hexpand(True)
         self._cycle_entry.set_text(
             ", ".join(str(v) for v in self.config.get("dpi_cycle", [])))
         self._cycle_entry.connect("changed", self._on_cycle_changed)
@@ -716,13 +828,13 @@ class MainWindow(Adw.ApplicationWindow):
         self._ss_on.set_active(bool(self.config["smartshift"]["on"]))
         self._ss_on.connect("notify::active", self._on_smartshift_changed)
         ss_group.add(self._ss_on)
-        self._ss_thr = Gtk.SpinButton.new_with_range(0, 255, 1)
+        self._ss_thr = make_spin_button(0, 255, 1, width_chars=5)
         self._ss_thr.set_value(self.config["smartshift"]["threshold"])
         self._ss_thr.connect("value-changed", self._on_smartshift_changed)
         thr_row = Adw.ActionRow(title="Flick threshold (0–255; 255 = always ratcheted)")
         thr_row.add_suffix(self._ss_thr)
         ss_group.add(thr_row)
-        self._ss_tor = Gtk.SpinButton.new_with_range(0, 255, 1)
+        self._ss_tor = make_spin_button(0, 255, 1, width_chars=5)
         self._ss_tor.set_value(self.config["smartshift"]["torque"])
         self._ss_tor.connect("value-changed", self._on_smartshift_changed)
         tor_row = Adw.ActionRow(title="Torque (enhanced SmartShift only)")
@@ -739,8 +851,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._hs_inv.set_active(bool(self.config["hires_scroll"]["invert"]))
         self._hs_inv.connect("notify::active", self._on_hires_changed)
         hs_group.add(self._hs_inv)
-        self._hs_mult = Gtk.SpinButton.new_with_range(0.05, 3.0, 0.05)
-        self._hs_mult.set_digits(2)
+        self._hs_mult = make_spin_button(0.05, 3.0, 0.05, width_chars=5,
+                                         digits=2)
         self._hs_mult.set_value(self.config["hires_scroll"]["multiplier"])
         self._hs_mult.connect("value-changed", self._on_hires_changed)
         mult_row = Adw.ActionRow(title="Scroll speed multiplier")
@@ -873,13 +985,6 @@ class MainWindow(Adw.ApplicationWindow):
             if level is not None and level >= 0:
                 batt = "Battery {}%".format(level)
                 bstr = st.get("battery_status", "")
-                # Stopgap trend detection (daemon does the same after
-                # its next restart): this firmware reports "discharging"
-                # even while USB-charging; a rising level is charging.
-                prev = getattr(self, "_prev_battery_level", None)
-                if prev is not None and level > prev:
-                    bstr = "recharging"
-                self._prev_battery_level = level
                 if bstr and bstr != "unknown":
                     batt += " ({})".format(bstr)
                 parts.append(batt)

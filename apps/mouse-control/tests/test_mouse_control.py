@@ -169,11 +169,35 @@ def test_config_roundtrip(tmp_path=None):
 
 
 def test_parse_battery_unified():
-    # [discharge %, level code, status, ...]; status 3 = full
-    b = hidpp.HidppDevice.parse_battery(bytes([15, 3, 0]))
+    # GetStatus: [SoC %, level bits, charging status, external power];
+    # charging status: 0 discharging, 1 recharging, 2 slow, 3 full, 4 error
+    b = hidpp.HidppDevice.parse_battery(bytes([15, 2, 0, 0]))
     assert b == {"level": 15, "status": "discharging"}
-    b = hidpp.HidppDevice.parse_battery(bytes([80, 9, 1]))
-    assert b["status"] == "recharging"
+    b = hidpp.HidppDevice.parse_battery(bytes([90, 8, 1, 1]))
+    assert b == {"level": 90, "status": "recharging"}
+    b = hidpp.HidppDevice.parse_battery(bytes([50, 4, 2, 1]))
+    assert b["status"] == "slow recharge"
+    b = hidpp.HidppDevice.parse_battery(bytes([100, 8, 3, 1]))
+    assert b["status"] == "full"
+    b = hidpp.HidppDevice.parse_battery(bytes([50, 4, 4, 0]))
+    assert b["status"] == "not charging"
+
+
+def test_battery_uses_get_status_function():
+    # Regression: func 0 is GetCapabilities ([level bitmask 0x0F, flags,
+    # 0, ...]) — reading it as a percentage gave a stuck "15%".
+    dev = hidpp.HidppDevice("/nonexistent")
+    seen = {}
+
+    def fake_call(feature_index, function, params=b"", sw_id=2, timeout=2.0):
+        seen["feature_index"] = feature_index
+        seen["function"] = function
+        return bytes([90, 8, 1, 1])
+
+    dev.feature_index = lambda fid: (8, 0)
+    dev.call = fake_call
+    assert dev.battery() == {"level": 90, "status": "recharging"}
+    assert seen == {"feature_index": 8, "function": 1}
 
 
 def test_wheel_scaler_math():
@@ -222,16 +246,17 @@ def test_thumbwheel_one_trigger_per_notification():
     assert len(d.executor.triggers) == 1
 
 
-def test_effective_battery_status_trend():
+def test_effective_battery_status_trusts_device():
     import mouse_controld as M
-    # firmware reports discharging byte while charging; rising wins
-    assert M.effective_battery_status(16, "discharging", 15) == "recharging"
-    assert M.effective_battery_status(14, "discharging", 15) == "discharging"
-    assert M.effective_battery_status(15, "discharging", 15) == "unknown"
-    assert M.effective_battery_status(15, "discharging", None) == "unknown"
-    # explicit device states always win
-    assert M.effective_battery_status(90, "full", 89) == "full"
-    assert M.effective_battery_status(50, "recharging", 50) == "recharging"
+    # The GetStatus charging byte is authoritative (verified live:
+    # [90, 8, 1, 1] while USB-charging); no trend inference needed.
+    assert M.effective_battery_status("recharging") == "recharging"
+    assert M.effective_battery_status("discharging") == "discharging"
+    assert M.effective_battery_status("full") == "full"
+    assert M.effective_battery_status("slow recharge") == "slow recharge"
+    assert M.effective_battery_status("unknown") == "unknown"
+    assert M.effective_battery_status(None) == "unknown"
+    assert M.effective_battery_status("") == "unknown"
 
 
 def test_low_battery_band():

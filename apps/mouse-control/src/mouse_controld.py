@@ -56,27 +56,16 @@ log = logging.getLogger("mouse-control.daemon")
 STATUS_WRITE_INTERVAL = 10.0  # heartbeat, seconds
 
 
-def effective_battery_status(level, device_status, prev_level):
-    """Decide the display status.
-
-    This firmware's Unified Battery status byte stays 0 ("discharging")
-    even while USB-charging (verified live), so fall back to trend:
-    rising level = recharging, falling = discharging, flat = trust the
-    device string only when it is not the ambiguous discharging byte.
-    """
-    if device_status in ("recharging", "almost full", "full",
-                         "slow recharge"):
-        return device_status
-    if level is not None and prev_level is not None:
-        if level > prev_level:
-            return "recharging"
-        if level < prev_level:
-            return "discharging"
-    return "unknown" if device_status == "discharging" else device_status
+def effective_battery_status(device_status):
+    """Decide the display status: trust the device's Unified Battery
+    charging-status byte. (An earlier trend-based fallback existed only
+    because battery() mistakenly called GetCapabilities func 0, whose
+    padding byte always read "discharging" at a stuck 15%.)"""
+    return device_status or "unknown"
 
 
 LOW_BATTERY_THRESHOLDS = (20, 10, 5)
-_CHARGING_STATES = ("recharging", "almost full", "full", "slow recharge")
+_CHARGING_STATES = ("recharging", "full", "slow recharge")
 
 
 def low_battery_band(level, effective_status, notified_band):
@@ -132,7 +121,6 @@ class MouseDaemon:
         }
         self._status_path = cfgmod.STATUS_PATH
         self._last_status_write = 0.0
-        self._prev_battery_level = None
         self._low_batt_notified = None
         self._last_battery_poll = 0.0
 
@@ -274,10 +262,7 @@ class MouseDaemon:
         try:
             bat = self.hidpp.battery()
             lvl = bat["level"]
-            eff = effective_battery_status(lvl, bat["status"],
-                                           self._prev_battery_level)
-            if lvl is not None:
-                self._prev_battery_level = lvl
+            eff = effective_battery_status(bat["status"])
             self._set_status(
                 battery_level=lvl if lvl is not None else -1,
                 battery_status=eff)

@@ -20,6 +20,17 @@ export class Application extends Adw.Application {
   private window: StickyNotes | null = null;
   private note_windows: Window[] = [];
 
+  // Deferred closed-note bookkeeping (see _schedule_note_closed):
+  // notes closed moments ago whose open=false decision is pending,
+  // whether the all-notes window is likewise pending its
+  // show-all-notes=false, the running batch timer, and the
+  // app-quit latch.
+  private _quitting = false;
+  private _pending_closed_notes = new Map<string, Note>();
+  private _all_notes_pending_close = false;
+  private _close_batch_timer = 0;
+  private _close_batch_count = 0;
+
   notes_list = Gio.ListStore.new(Note.$gtype) as Gio.ListStore<Note>;
 
   open_new_note = false;
@@ -121,7 +132,84 @@ export class Application extends Adw.Application {
     return save_notes(array);
   }
 
+  // Window closes are not immediately recorded as open=false. A
+  // dash "Quit" (or app quit) closes every window in quick
+  // succession; marking each note closed as its window closes
+  // would lose the whole session, and the next launch would
+  // reopen nothing. Instead, closes are batched for a short
+  // window: if several windows close together, the app is quitting
+  // (app quit action / no windows left), or the batch otherwise
+  // represents a quit, the notes stay marked open and reopen —
+  // restored by the extension — on the next launch. A single
+  // deliberate close while the app keeps running is recorded
+  // open=false once the batch expires. Reopening a note within
+  // the batch window cancels its pending close.
+  private _arm_close_batch_timer() {
+    if (this._close_batch_timer) GLib.source_remove(this._close_batch_timer);
+    this._close_batch_timer = GLib.timeout_add(
+      GLib.PRIORITY_DEFAULT,
+      600,
+      () => {
+        this._close_batch_timer = 0;
+        this._resolve_pending_closed_notes();
+        return GLib.SOURCE_REMOVE;
+      },
+    );
+  }
+
+  private _schedule_note_closed(note: Note) {
+    if (!this._pending_closed_notes.has(note.uuid)) {
+      this._pending_closed_notes.set(note.uuid, note);
+      this._close_batch_count++;
+    }
+    this._arm_close_batch_timer();
+  }
+
+  private _schedule_all_notes_closed() {
+    if (!this._all_notes_pending_close) {
+      this._all_notes_pending_close = true;
+      this._close_batch_count++;
+    }
+    this._arm_close_batch_timer();
+  }
+
+  private _cancel_pending_closed(uuid: string) {
+    this._pending_closed_notes.delete(uuid);
+    if (this._pending_closed_notes.size === 0 && !this._all_notes_pending_close) {
+      if (this._close_batch_timer) {
+        GLib.source_remove(this._close_batch_timer);
+        this._close_batch_timer = 0;
+      }
+      this._close_batch_count = 0;
+    }
+  }
+
+  private _resolve_pending_closed_notes() {
+    const pending = [...this._pending_closed_notes.values()];
+    const batch = this._close_batch_count;
+    const all_notes_pending = this._all_notes_pending_close;
+    this._pending_closed_notes.clear();
+    this._all_notes_pending_close = false;
+    this._close_batch_count = 0;
+
+    const no_windows_left = this.note_windows.length === 0 && !this.window;
+    // Quit-like batch: leave open flags (and show-all-notes) as they
+    // are, so the next launch reopens everything that was open.
+    if (this._quitting || no_windows_left || batch >= 2) return;
+
+    for (const note of pending) note.open = false;
+    if (all_notes_pending) settings.set_boolean("show-all-notes", false);
+  }
+
   public vfunc_shutdown() {
+    // Pending closes are intentionally not resolved here: reaching
+    // shutdown means the app is quitting, so notes that were open
+    // stay marked open for the next launch (save() below persists
+    // their current in-memory flags).
+    if (this._close_batch_timer) {
+      GLib.source_remove(this._close_batch_timer);
+      this._close_batch_timer = 0;
+    }
     this.save();
 
     super.vfunc_shutdown();
@@ -193,7 +281,10 @@ export class Application extends Adw.Application {
       return action;
     };
 
-    add_action("quit", () => this.quit());
+    add_action("quit", () => {
+      this._quitting = true;
+      this.quit();
+    });
     add_action("about", () => this.show_about());
     add_action("preferences", () => this.show_preferences());
     add_action("new-note", () => this.new_note());
@@ -376,6 +467,7 @@ export class Application extends Adw.Application {
   }
 
   all_notes() {
+    this._all_notes_pending_close = false;
     if (!this.window) {
       this.window = new StickyNotes({
         application: this,
@@ -392,7 +484,7 @@ export class Application extends Adw.Application {
 
       this.window.connect("close-request", () => {
         this.window = null;
-        settings.set_boolean("show-all-notes", false);
+        this._schedule_all_notes_closed();
       });
 
       this.window.add_controller(this.new_controller());
@@ -419,6 +511,8 @@ export class Application extends Adw.Application {
 
     if (!note) return;
 
+    this._cancel_pending_closed(uuid);
+
     const note_window = this.note_windows.find((window) =>
       window.note.uuid === uuid
     );
@@ -438,9 +532,7 @@ export class Application extends Adw.Application {
     window.add_controller(this.new_controller());
 
     window.connect("close-request", () => {
-      if (!(this.note_windows.length === 1 && !this.window)) {
-        note.open = false;
-      }
+      this._schedule_note_closed(note);
 
       this.note_windows = this.note_windows.filter((win) => win !== window);
       this.window?.set_note_visible(note.uuid, false);

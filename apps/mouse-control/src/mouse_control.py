@@ -244,35 +244,35 @@ class MouseMap(Gtk.DrawingArea):
     """Mouse map: renders the device SVG (librsvg) and maps clicks
     to controls by the SVG's button rectangles.
 
-    Artwork: data/mx-master-3s.svg, an original top-view drawing made
-    for this project (288x415 px space; see the file's header comment).
-    Rectangles below are in that pixel space; thumbwheel halves
-    map to the thumb_left/thumb_right actions.
+    Artwork: data/mx-master-3s.svg (source viewBox space,
+    78x117.740 units, right side cropped). Rectangles below are
+    in that space;
+    thumbwheel halves map to the thumb_left/thumb_right actions.
     """
 
-    SVG_W, SVG_H = 288.0, 415.0
+    SVG_W, SVG_H = 78.0, 117.73977
     # SVG button elements in CID order: button0..6 = Left, Right,
     # Middle, Back, Forward, Gesture,
-    # SmartShift. Thumbwheel has no button element; its zones sit to
-    # the right of the Forward/Back pills (upper = thumb_right,
-    # lower = thumb_left). Rects are in cropped SVG px space, enlarged
-    # a bit for thin side buttons.
+    # SmartShift. Thumbwheel zones cover the track to the right of
+    # the Forward/Back pills (upper = thumb_right,
+    # lower = thumb_left). Rects are in source viewBox units,
+    # enlarged a bit for thin side buttons.
     BUTTON_RECTS = {
-        "left": (88, 11, 84, 160),
-        "right": (171, 17, 83, 151),
-        "middle": (154, 56, 38, 69),
-        "smartshift": (158, 149, 30, 38),
-        "forward": (52, 158, 38, 42),
-        "back": (52, 202, 38, 42),
-        "thumb_right": (92, 158, 42, 42),
-        "thumb_left": (92, 202, 42, 42),
-        "gesture": (8, 214, 34, 38),
+        "left": (23, 1, 21, 46),
+        "right": (44, 1, 38, 50),
+        "middle": (38, 13, 18, 25),
+        "smartshift": (43, 41, 8, 12),
+        "forward": (21, 44, 15, 14),
+        "back": (21, 58, 15, 14),
+        "thumb_right": (29, 35, 10, 16),
+        "thumb_left": (32, 51, 10, 17),
+        "gesture": (6, 57, 15, 14),
     }
 
     def __init__(self):
         super().__init__()
-        self.set_content_width(240)
-        self.set_content_height(345)
+        self.set_content_width(233)
+        self.set_content_height(352)
         self.set_draw_func(self._draw)
         self.selected = "forward"
         self.on_select = None

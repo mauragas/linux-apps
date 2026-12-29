@@ -316,7 +316,8 @@ class MouseMap(Gtk.DrawingArea):
         self.set_content_width(233)
         self.set_content_height(352)
         self.set_draw_func(self._draw)
-        self.selected = "forward"
+        # No control is highlighted until one is picked for editing.
+        self.selected = None
         self.on_select = None
         self._handle = None
         self._rsvg = None
@@ -371,10 +372,18 @@ class MouseMap(Gtk.DrawingArea):
             self.queue_draw()
             if self.on_select:
                 self.on_select(self.selected)
+        else:
+            # Clicked away from every control: drop the highlight.
+            self.clear_selection()
 
     def select(self, name):
         self.selected = name
         self.queue_draw()
+
+    def clear_selection(self):
+        if self.selected is not None:
+            self.selected = None
+            self.queue_draw()
 
     def _rr(self, ctx, x, y, w, h, r):
         # A radius wider than half the smaller side would make the
@@ -765,6 +774,18 @@ class MainWindow(Adw.ApplicationWindow):
         self._map.set_halign(Gtk.Align.CENTER)
         self._map.on_select = self._on_map_select
         left.append(self._map)
+        # Clicking anywhere in the window content clears the mouse-map
+        # highlight. This runs in the capture phase, before the clicked
+        # widget's own handlers, so a click on a mouse-map control or an
+        # Edit button still re-selects (and opens its editor) right
+        # after; clicks on settings/E entries just deselect. Clicks in
+        # the modal editor dialog don't reach this box, so the
+        # highlight stays put while editing; it clears on close below.
+        click_away = Gtk.GestureClick()
+        click_away.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        click_away.connect(
+            "pressed", lambda *_a: self._map.clear_selection())
+        root.add_controller(click_away)
         control_list = Gtk.ListBox()
         control_list.set_selection_mode(Gtk.SelectionMode.NONE)
         left.append(control_list)
@@ -909,6 +930,7 @@ class MainWindow(Adw.ApplicationWindow):
         dlg = ActionEditorDialog(
             self, CONTROL_LABELS[name], action,
             lambda new: self._apply_button(name, new))
+        dlg.connect("closed", lambda *_a: self._map.clear_selection())
         dlg.present(self)
 
     def _apply_button(self, name, new):
@@ -919,10 +941,12 @@ class MainWindow(Adw.ApplicationWindow):
         self._save()
 
     def _edit_thumb(self, side):
+        self._map.select("thumb_" + side)
         action = self.config["thumbwheel"].get(side)
         dlg = ActionEditorDialog(
             self, THUMB_LABELS[side], action,
             lambda new: self._apply_thumb(side, new))
+        dlg.connect("closed", lambda *_a: self._map.clear_selection())
         dlg.present(self)
 
     def _apply_thumb(self, side, new):

@@ -70,6 +70,28 @@ export function isDefaultPlacementWindowTitle(title) {
         || title === EMPTY_NOTE_WINDOW_TITLE;
 }
 
+// Whether a freshly created note window should be kept hidden until
+// its saved position has been reapplied, so it never paints at the
+// compositor's default placement only to jump to the saved rect a
+// moment later:
+//
+// - No title yet: hold. The title identifies the saved entry, and it
+//   can arrive after window creation; decide again when it does.
+// - Default-placement titles (all-notes, empty notes): never hold.
+//   They keep the default placement by design, so showing them at
+//   once is correct.
+// - A saved position exists for the title: hold, restore hidden,
+//   then reveal in place.
+// - Otherwise (first run, brand-new note): show at once at the
+//   default placement; there is no saved rect to jump to.
+export function shouldHoldWindowUntilRestored(title, hasSavedPosition) {
+    if (!title)
+        return true;
+    if (isDefaultPlacementWindowTitle(title))
+        return false;
+    return !!hasSavedPosition;
+}
+
 export function resolveMonitorIndex(savedMonitor, monitors, primaryIndex) {
     if (!savedMonitor || !monitors?.length)
         return primaryIndex;

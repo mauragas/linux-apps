@@ -10,6 +10,7 @@ import {
     rectFromRelative,
     rectsMatch,
     resolveMonitorIndex,
+    shouldHoldWindowUntilRestored,
 } from './geometry.js';
 
 const STICKY_WM_CLASSES = new Set([
@@ -19,6 +20,15 @@ const STICKY_WM_CLASSES = new Set([
 const RESTORE_DELAY_MS = 800;
 const RESTORE_VERIFY_DELAYS_MS = [2500, 3500, 4000];
 const RESTORE_GRACE_MS = 12000;
+// A note window held hidden until restored is revealed with a short
+// fade once its frame rect matches the restored target. The poll
+// bounds how long a non-sticking move stays hidden (the verify
+// retries get further attempts, still hidden); the timeout is the
+// safety net that guarantees a held window is always shown.
+const REVEAL_FADE_MS = 200;
+const HOLD_POLL_MS = 100;
+const HOLD_MAX_POLLS = 25;
+const HOLD_TIMEOUT_MS = 6000;
 const SAVE_DEBOUNCE_MS = 1500;
 const STATE_FILENAME = 'window-state.json';
 const DEBUG_LOGS = GLib.getenv('STICKY_NOTES_DEBUG') === '1'
@@ -62,6 +72,8 @@ export default class StickyNotesExtension extends Extension {
         this._monitorTopology = new Map();
         this._topologyGeneration = (this._topologyGeneration ?? 0) + 1;
         this._restoreGraceUntil = new Map();
+        this._heldHiddenWindows = new Set();
+        this._heldRevealGeneration = new Map();
 
         this._log(`enabled — loaded ${Object.keys(this._savedState).length} saved positions`);
 
@@ -111,6 +123,8 @@ export default class StickyNotesExtension extends Extension {
         this._savedState = null;
         this._restoredTitles = null;
         this._restoreGraceUntil = null;
+        this._heldHiddenWindows = null;
+        this._heldRevealGeneration = null;
         this._timers = null;
     }
 
@@ -256,7 +270,7 @@ export default class StickyNotesExtension extends Extension {
     _tryTrackWindow(window) {
         if (this._isStickyNote(window)) {
             this._log(`window-created (immediate): "${window.get_title()}" wm="${window.get_wm_class()}"`);
-            this._onStickyWindowCreated(window);
+            this._onStickyWindowCreated(window, true);
             return;
         }
 
@@ -265,7 +279,7 @@ export default class StickyNotesExtension extends Extension {
         const sid = window.connect('notify::wm-class', () => {
             if (this._isStickyNote(window)) {
                 this._log(`notify::wm-class matched: "${window.get_title()}" wm="${window.get_wm_class()}"`);
-                this._onStickyWindowCreated(window);
+                this._onStickyWindowCreated(window, true);
             }
             this._removeWmClassWatcher(window);
         });
@@ -287,7 +301,120 @@ export default class StickyNotesExtension extends Extension {
         return GLib.get_monotonic_time() / 1000 < until;
     }
 
-    _onStickyWindowCreated(window) {
+    _shouldHoldWindow(window) {
+        const title = window.get_title();
+        return shouldHoldWindowUntilRestored(
+            title, !!title && !!this._savedState?.[title]);
+    }
+
+    _windowActor(window) {
+        return window.get_compositor_private?.()
+            ?? window.get_actor?.()
+            ?? null;
+    }
+
+    // Keep a freshly created note window invisible until its saved
+    // position has been reapplied, so it never paints at the
+    // compositor's default placement and then jumps. Both hiding
+    // and opacity are set: the shell may re-show the actor when the
+    // window maps, but the zero opacity still keeps it unseen.
+    _ensureWindowHidden(window) {
+        const actor = this._windowActor(window);
+        if (actor) {
+            actor.visible = false;
+            actor.opacity = 0;
+        }
+    }
+
+    _hideWindow(window) {
+        if (!this._heldHiddenWindows)
+            return;
+        this._heldHiddenWindows.add(window);
+        this._ensureWindowHidden(window);
+        this._log(`holding hidden until restored: "${window.get_title() || '(no title yet)'}"`);
+        // Safety net: a held window must always be shown eventually,
+        // even if its title/restore never settles.
+        this._later(HOLD_TIMEOUT_MS, () => this._revealWindow(window));
+    }
+
+    _revealWindow(window, fade = true) {
+        if (!this._heldHiddenWindows?.delete(window))
+            return;
+        this._heldRevealGeneration?.delete(window);
+        const actor = this._windowActor(window);
+        if (!actor)
+            return;
+        this._log(`revealing window: "${window.get_title() || '(no title yet)'}"`);
+        actor.visible = true;
+        if (!fade || typeof actor.save_easing_state !== 'function') {
+            actor.opacity = 255;
+            return;
+        }
+        actor.opacity = 0;
+        actor.save_easing_state();
+        actor.set_easing_duration(REVEAL_FADE_MS);
+        actor.set_opacity(255);
+        actor.restore_easing_state();
+    }
+
+    // The title (and with it, the saved entry) may only arrive after
+    // creation. Once it is known that no restore is needed, show the
+    // window at its default placement right away; if a restore is
+    // needed, stay hidden and let the scheduled restore reveal it.
+    _onHeldTitleChanged(window) {
+        if (!this._heldHiddenWindows?.has(window))
+            return;
+        if (!this._shouldHoldWindow(window))
+            this._revealWindow(window, false);
+        else
+            this._ensureWindowHidden(window);
+    }
+
+    // Once a hidden restore move has been issued, wait until the
+    // frame rect actually matches the target, then fade the window
+    // in. If the move does not stick, stop polling and stay hidden:
+    // the verify retries re-attempt the move (still hidden) and
+    // reschedule this check, and the hold timeout reveals anyway.
+    _scheduleHeldReveal(window, target) {
+        const generation = (this._heldRevealGeneration?.get(window) ?? 0) + 1;
+        this._heldRevealGeneration?.set(window, generation);
+        let attempts = 0;
+        const check = () => {
+            if (this._heldRevealGeneration?.get(window) !== generation)
+                return;
+            if (!this._trackedWindows?.has(window)
+                || !this._heldHiddenWindows?.has(window))
+                return;
+            // The actor may only have appeared (or been re-shown by
+            // the shell on map) since the window was first hidden.
+            this._ensureWindowHidden(window);
+            attempts++;
+            let rect = null;
+            try {
+                rect = window.get_frame_rect();
+            } catch (e) {
+                this._log(`frame rect unavailable: ${e}`);
+            }
+            if (rect && rectsMatch(rect, target)) {
+                this._revealWindow(window);
+                return;
+            }
+            if (attempts < HOLD_MAX_POLLS)
+                this._later(HOLD_POLL_MS, check);
+        };
+        this._later(HOLD_POLL_MS, check);
+    }
+
+    // Run a restore attempt; if it moved a held-hidden window,
+    // arrange for it to be faded in once the move has taken effect.
+    _attemptRestore(window, isRetry = false) {
+        const target = this._restoreWindow(window, isRetry);
+        if (target && this._heldHiddenWindows?.has(window))
+            this._scheduleHeldReveal(window, target);
+        return target;
+    }
+
+    _onStickyWindowCreated(window, allowHold = false) {
         if (this._trackedWindows.has(window))
             return;
         // Only real note windows are tracked. GTK popovers/menus and
@@ -300,11 +427,18 @@ export default class StickyNotesExtension extends Extension {
 
         this._log(`tracking window: "${window.get_title() || '(no title yet)'}"`);
         this._beginRestoreGrace(window);
+        // Windows that already exist when the extension is enabled
+        // are on screen already; hiding them now would just make
+        // them vanish and fade back. Only windows created from now
+        // on are held hidden until restored.
+        if (allowHold && this._shouldHoldWindow(window))
+            this._hideWindow(window);
         this._scheduleRestore(window);
 
         const signals = [
             window.connect('position-changed', () => this._queueSave()),
             window.connect('size-changed', () => this._queueSave()),
+            window.connect('notify::title', () => this._onHeldTitleChanged(window)),
             window.connect('unmanaging', () => {
                 const closingTitle = window.get_title();
                 this._log(`unmanaging: "${closingTitle}"`);
@@ -315,6 +449,8 @@ export default class StickyNotesExtension extends Extension {
                 this._disconnectWindow(window, signals);
                 this._trackedWindows.delete(window);
                 this._restoreGraceUntil.delete(window);
+                this._heldHiddenWindows?.delete(window);
+                this._heldRevealGeneration?.delete(window);
             }),
         ];
         this._trackedWindows.set(window, signals);
@@ -334,7 +470,7 @@ export default class StickyNotesExtension extends Extension {
     _scheduleRestore(window) {
         this._later(RESTORE_DELAY_MS, () => {
             try {
-                this._restoreWindow(window);
+                this._attemptRestore(window);
             } catch (e) {
                 this._log(`restore failed (will keep learned position): ${e}`);
             }
@@ -347,7 +483,7 @@ export default class StickyNotesExtension extends Extension {
             return;
         this._later(delay, () => {
             try {
-                this._restoreWindow(window, true);
+                this._attemptRestore(window, true);
             } catch (e) {
                 this._log(`verify-restore failed: ${e}`);
             }
@@ -401,6 +537,7 @@ export default class StickyNotesExtension extends Extension {
             this._restoredTitles.add(title);
             this._scheduleVerifyRestore(window, 0);
         }
+        return target;
     }
 
     _retryNeedsReapply(window, target) {

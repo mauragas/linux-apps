@@ -7,6 +7,7 @@ import {
     rectFromRelative,
     rectsMatch,
     resolveMonitorIndex,
+    shouldHoldWindowUntilRestored,
 } from '../geometry.js';
 
 const MONITORS = [
@@ -156,6 +157,27 @@ test('missing or differently-cased titles are not default-placement windows', ()
     assert.equal(isDefaultPlacementWindowTitle(''), false);
     assert.equal(isDefaultPlacementWindowTitle('sticky notes'), false);
     assert.equal(isDefaultPlacementWindowTitle('Sticky Notes '), false);
+});
+
+test('a note with a saved position is held until restored', () => {
+    assert.equal(shouldHoldWindowUntilRestored('Shopping list', true), true);
+});
+
+test('a note without a saved position shows at once', () => {
+    assert.equal(shouldHoldWindowUntilRestored('Shopping list', false), false);
+    assert.equal(shouldHoldWindowUntilRestored('Shopping list', undefined), false);
+});
+
+test('default-placement windows are never held, even with a saved entry', () => {
+    assert.equal(shouldHoldWindowUntilRestored('Sticky Notes', true), false);
+    assert.equal(shouldHoldWindowUntilRestored('Sticky Note', true), false);
+    assert.equal(shouldHoldWindowUntilRestored('Sticky Note', false), false);
+});
+
+test('a window without a title yet is held until the title arrives', () => {
+    assert.equal(shouldHoldWindowUntilRestored(null, false), true);
+    assert.equal(shouldHoldWindowUntilRestored('', true), true);
+    assert.equal(shouldHoldWindowUntilRestored(undefined, false), true);
 });
 
 test('missing saved monitor metadata resolves to the primary monitor', () => {

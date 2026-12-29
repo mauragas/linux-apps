@@ -11,11 +11,22 @@ Shipped defaults:
     multiplier 0.4; thumbwheel diverted -> volume down/up;
     Forward (CID 0x56) -> KEY_NEXTSONG; Gesture (CID 0xc3) ->
     ChangeHost(previous); SmartShift button (CID 0xc4) -> KEY_PLAYPAUSE.
+
+In hand-written configs, keypress keys may also use friendly names
+("Super", "Ctrl", "Alt", "Shift", "Tab", ...); they are canonicalized
+to KEY_* names on load. E.g. Gesture -> Super alone:
+{"action": "keypress", "keys": ["KEY_LEFTMETA"]}, or Super+Tab:
+{"action": "keypress", "keys": ["Super", "KEY_TAB"]}.
 """
 
 import copy
 import json
 import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from inputdev import canonical_key_name  # noqa: E402
 
 APP_NAME = "mouse-control"
 CONFIG_DIR = os.path.join(
@@ -108,8 +119,15 @@ def _normalize_action(action, fallback=None):
         return fallback
     out = {"action": atype}
     if atype == "keypress":
-        keys = action.get("keys") or []
-        keys = [str(k) for k in keys if isinstance(k, str) and k]
+        # Canonicalize hand-written names ("Super", "KEY_LEFTMETA",
+        # "tab", ...) to KEY_* names the daemon can send; unknown names
+        # and duplicates are dropped (order preserved: modifiers first
+        # as listed, released in reverse by the executor).
+        keys = []
+        for raw in action.get("keys") or []:
+            name = canonical_key_name(raw)
+            if name is not None and name not in keys:
+                keys.append(name)
         if not keys:
             return fallback
         out["keys"] = keys

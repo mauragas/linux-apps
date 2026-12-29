@@ -25,7 +25,16 @@ gi.require_version("Adw", "1")
 from gi.repository import Adw, Gdk, Gio, GLib, Gtk  # noqa: E402
 
 import config as cfgmod  # noqa: E402
-from inputdev import CODE_TO_KEY, KEY_CODES  # noqa: E402
+from inputdev import (  # noqa: E402
+    CODE_TO_KEY,
+    KEY_CODES,
+    MODIFIER_EQUIVALENT,
+    MODIFIER_TOGGLES,
+    combine_keys,
+    key_label,
+    keys_label,
+    split_modifiers,
+)
 
 APP_ID = "io.github.mauragas.mouse-control"
 
@@ -61,7 +70,7 @@ def action_summary(action):
         return "Factory default"
     atype = action.get("action", "none")
     if atype == "keypress":
-        return "Keypress: " + " + ".join(action.get("keys", []))
+        return "Keypress: " + keys_label(action.get("keys", []))
     if atype == "mouse_button":
         return "Mouse button: " + str(action.get("button", "middle")).title()
     if atype == "scroll":
@@ -91,7 +100,9 @@ def _gdk_keyval_map():
         "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z",
         "0", "1", "2", "3", "4", "5", "6", "7", "8", "9",
         "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10",
-        "F11", "F12", "Escape", "Tab", "Return", "space", "BackSpace",
+        "F11", "F12", "F13", "F14", "F15", "F16", "F17", "F18", "F19",
+        "F20", "F21", "F22", "F23", "F24",
+        "Escape", "Tab", "Return", "space", "BackSpace",
         "Up", "Down", "Left", "Right", "Home", "End", "Page_Up",
         "Page_Down", "Insert", "Delete", "Caps_Lock", "Num_Lock",
         "Scroll_Lock", "Pause", "Menu",
@@ -152,8 +163,9 @@ def evdev_name_from_event(event):
 class KeyCaptureButton(Gtk.Button):
     """Click to capture a key combination (press keys, then release)."""
 
-    def __init__(self, initial=None):
+    def __init__(self, initial=None, on_change=None):
         super().__init__(label="Click, then press keys…")
+        self._on_change = on_change
         self.keys = list(initial or [])
         self._capturing = False
         self._held = []
@@ -166,13 +178,18 @@ class KeyCaptureButton(Gtk.Button):
         self.add_controller(self._ctrl)
         self._refresh_label()
 
+    def _notify_change(self):
+        if self._on_change is not None:
+            self._on_change()
+
     def _refresh_label(self):
         if self.keys:
-            self.set_label(" + ".join(self.keys) + "  (click to rebind)")
+            self.set_label(keys_label(self.keys) + "  (click to rebind)")
         elif self._capturing:
             self.set_label("Listening… press keys, then release")
         else:
             self.set_label("Click, then press keys…")
+        self._notify_change()
 
     def _on_clicked(self, _btn):
         self.grab_focus()
@@ -190,7 +207,8 @@ class KeyCaptureButton(Gtk.Button):
                 self._held.append(name)
             if name not in self._captured:
                 self._captured.append(name)
-            self.set_label(" + ".join(self._captured))
+            self.set_label(keys_label(self._captured))
+            self._notify_change()
         return True  # swallow while capturing
 
     def _on_released(self, ctrl, keyval, keycode, _state):
@@ -379,27 +397,56 @@ class ActionEditorDialog(Adw.Dialog):
                     if k == current), 0)
         self._type_row.set_selected(idx)
 
-        # keypress
+        # keypress: captured combination, picked single key, and modifier
+        # toggles. The toggles exist so combinations like Super or
+        # Super+Tab can be built without physically capturing Super --
+        # the compositor may swallow that keypress before this UI sees
+        # it. Modifiers already in the preset start toggled on and are
+        # stripped from the capture/dropdown body.
+        preset_keys = list((action or {}).get("keys", []))
+        preset_mods, preset_body = split_modifiers(preset_keys)
         self._key_capture = KeyCaptureButton(
-            (action or {}).get("keys", []))
+            preset_body, on_change=self._refresh_key_preview)
         key_row = Adw.ActionRow(title="Key combination")
         key_row.add_suffix(self._key_capture)
         self._key_row = key_row
 
-        key_names = sorted(KEY_CODES.keys())
-        self._key_combo = Gtk.DropDown.new_from_strings(key_names)
-        preset = (action or {}).get("keys", [])
-        if preset:
-            pick = preset[-1]
-            if pick in key_names:
-                self._key_combo.set_selected(key_names.index(pick))
+        ordered_keys = (
+            [name for name, _label in MODIFIER_TOGGLES]
+            + ["KEY_RIGHTCTRL", "KEY_RIGHTALT", "KEY_RIGHTSHIFT",
+               "KEY_RIGHTMETA"]
+            + sorted(n for n in KEY_CODES if n not in MODIFIER_EQUIVALENT)
+        )
+        self._key_names = ordered_keys
+        self._key_combo = Gtk.DropDown.new_from_strings(
+            [key_label(n) for n in ordered_keys])
+        pick = preset_body[-1] if preset_body else (
+            preset_keys[-1] if preset_keys else None)
+        if pick in ordered_keys:
+            self._key_combo.set_selected(ordered_keys.index(pick))
         pick_row = Adw.ActionRow(title="…or pick a single key")
         pick_row.add_suffix(self._key_combo)
         self._pick_row = pick_row
         # Choosing from the dropdown replaces any captured binding.
-        self._key_combo.connect(
-            "notify::selected",
-            lambda *_a: self._key_capture.set_keys([]))
+        self._key_combo.connect("notify::selected", self._on_pick_changed)
+
+        self._mod_toggles = {}
+        mods_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        for mod_name, mod_label in MODIFIER_TOGGLES:
+            toggle = Gtk.ToggleButton(label=mod_label)
+            toggle.set_active(mod_name in preset_mods)
+            mods_box.append(toggle)
+            self._mod_toggles[mod_name] = toggle
+        for toggle in self._mod_toggles.values():
+            toggle.connect(
+                "toggled", lambda *_a: self._refresh_key_preview())
+        mod_row = Adw.ActionRow(
+            title="Modifiers",
+            subtitle="Added on top of the captured/picked key")
+        mod_row.add_suffix(mods_box)
+        self._mod_row = mod_row
+
+        self._key_result_row = Adw.ActionRow(title="Resulting combination")
 
         # mouse button
         self._btn_combo = Gtk.DropDown.new_from_strings(
@@ -456,7 +503,8 @@ class ActionEditorDialog(Adw.Dialog):
         rows_box = Gtk.ListBox()
         rows_box.set_selection_mode(Gtk.SelectionMode.NONE)
         rows_box.add_css_class("boxed-list")
-        for row in (self._type_row, key_row, pick_row, btn_row,
+        for row in (self._type_row, key_row, pick_row, mod_row,
+                    self._key_result_row, btn_row,
                     scroll_row, dpi_row, host_row, cmd_row):
             rows_box.append(row)
         box.append(rows_box)
@@ -483,21 +531,59 @@ class ActionEditorDialog(Adw.Dialog):
         t = self._selected_type()
         self._key_row.set_visible(t == "keypress")
         self._pick_row.set_visible(t == "keypress")
+        self._mod_row.set_visible(t == "keypress")
+        self._key_result_row.set_visible(t == "keypress")
+        if t == "keypress":
+            self._refresh_key_preview()
         self._btn_row.set_visible(t == "mouse_button")
         self._scroll_row.set_visible(t == "scroll")
         self._dpi_row.set_visible(t == "set_dpi")
         self._host_row.set_visible(t == "change_host")
         self._cmd_row.set_visible(t == "command")
 
+    def _on_pick_changed(self, *_a):
+        # Choosing from the dropdown replaces any captured binding.
+        self._key_capture.set_keys([])
+        self._refresh_key_preview()
+
+    def _selected_modifiers(self):
+        return [name for name, _label in MODIFIER_TOGGLES
+                if self._mod_toggles[name].get_active()]
+
+    def _current_keys(self):
+        """Key list the dialog would apply right now (no side effects):
+        toggled modifiers + modifiers captured physically, on top of
+        the captured body key(s) or the dropdown pick."""
+        captured = list(self._key_capture.keys)
+        captured_mods, body = split_modifiers(captured)
+        if captured:
+            return combine_keys(
+                self._selected_modifiers() + captured_mods, body)
+        idx = self._key_combo.get_selected()
+        picked = (self._key_names[idx]
+                  if 0 <= idx < len(self._key_names) else None)
+        return combine_keys(
+            self._selected_modifiers(), [picked] if picked else [])
+
+    def _refresh_key_preview(self, *_a):
+        if not hasattr(self, "_mod_toggles") or \
+                not hasattr(self, "_key_result_row"):
+            return  # capture button reports before the dialog is built
+        keys = self._current_keys()
+        self._key_result_row.set_subtitle(
+            keys_label(keys) if keys else "—")
+
     def _on_apply_clicked(self, _btn):
         t = self._selected_type()
-        keys = self._key_capture.finish()
+        self._key_capture.finish()
+        keys = []
         if t == "keypress":
-            # Capture button wins; dropdown is the fallback/body key.
-            if not keys:
-                idx = self._key_combo.get_selected()
-                model = self._key_combo.get_model()
-                keys = [model.get_string(idx)]
+            # Modifiers captured physically also light up their toggles.
+            captured_mods, _body = split_modifiers(
+                list(self._key_capture.keys))
+            for name in captured_mods:
+                self._mod_toggles[name].set_active(True)
+            keys = self._current_keys()
         action = self._build(t, keys)
         self._on_apply(action)
         self.close()

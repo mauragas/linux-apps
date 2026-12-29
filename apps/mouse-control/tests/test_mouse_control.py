@@ -251,6 +251,89 @@ def test_low_battery_band():
     assert f(-1, "unknown", None) == (None, None)
 
 
+def test_config_super_and_modifier_aliases():
+    # Super alone (e.g. Gesture -> Super) in friendly and canonical forms
+    for keys in (["Super"], ["KEY_LEFTMETA"], ["leftmeta"], ["KEY_SUPER"]):
+        cfg = cfgmod.normalize_config(
+            {"buttons": {"gesture": {"action": "keypress", "keys": keys}}})
+        assert cfg["buttons"]["gesture"] == {
+            "action": "keypress", "keys": ["KEY_LEFTMETA"]}, keys
+    # Combination: canonicalized, deduped, order preserved
+    cfg = cfgmod.normalize_config({"buttons": {"gesture": {
+        "action": "keypress",
+        "keys": ["Super", "KEY_TAB", "KEY_TAB", "tab"]}}})
+    assert cfg["buttons"]["gesture"]["keys"] == ["KEY_LEFTMETA", "KEY_TAB"]
+    cfg = cfgmod.normalize_config({"buttons": {"gesture": {
+        "action": "keypress", "keys": ["ctrl", "alt", "delete"]}}})
+    assert cfg["buttons"]["gesture"]["keys"] == [
+        "KEY_LEFTCTRL", "KEY_LEFTALT", "KEY_DELETE"]
+    # Unknown key names are dropped; an all-unknown binding disappears
+    cfg = cfgmod.normalize_config({"buttons": {"gesture": {
+        "action": "keypress", "keys": ["KEY_NOPE", "Super"]}}})
+    assert cfg["buttons"]["gesture"]["keys"] == ["KEY_LEFTMETA"]
+    cfg = cfgmod.normalize_config({"buttons": {"gesture": {
+        "action": "keypress", "keys": ["KEY_NOPE"]}}})
+    assert "gesture" not in cfg["buttons"]
+
+
+def test_modifier_split_combine_and_labels():
+    from inputdev import (CODE_TO_KEY, KEY_CODES, canonical_key_name,
+                          combine_keys, key_label, keys_label,
+                          split_modifiers)
+    # Right-Ctrl exists now (the GDK fallback maps Control_R to it)
+    assert KEY_CODES["KEY_RIGHTCTRL"] == 97
+    assert CODE_TO_KEY[97] == "KEY_RIGHTCTRL"
+    assert KEY_CODES["KEY_LEFTMETA"] == 125
+    # split: right-side Super snaps to the Super toggle, order canonical
+    assert split_modifiers(["KEY_RIGHTMETA", "KEY_TAB"]) == (
+        ["KEY_LEFTMETA"], ["KEY_TAB"])
+    assert split_modifiers(["KEY_TAB", "KEY_LEFTCTRL"]) == (
+        ["KEY_LEFTCTRL"], ["KEY_TAB"])
+    # combine: modifiers first, deduped; lone Super stays lone Super
+    assert combine_keys(["KEY_LEFTMETA"], ["KEY_TAB"]) == [
+        "KEY_LEFTMETA", "KEY_TAB"]
+    assert combine_keys([], ["KEY_LEFTMETA"]) == ["KEY_LEFTMETA"]
+    assert combine_keys(["KEY_LEFTMETA"], ["KEY_LEFTMETA"]) == [
+        "KEY_LEFTMETA"]
+    assert combine_keys(["KEY_LEFTSHIFT"],
+                        ["KEY_RIGHTMETA", "KEY_TAB"]) == [
+        "KEY_LEFTSHIFT", "KEY_LEFTMETA", "KEY_TAB"]
+    # friendly labels + aliases
+    assert key_label("KEY_LEFTMETA") == "Super"
+    assert keys_label(["KEY_LEFTMETA", "KEY_TAB"]) == "Super + Tab"
+    assert canonical_key_name("Super") == "KEY_LEFTMETA"
+    assert canonical_key_name("KEY_SUPER") == "KEY_LEFTMETA"
+    assert canonical_key_name("nope") is None
+
+
+def test_super_keypress_executor_events():
+    import actions as actions_mod
+    from inputdev import EV_KEY, KEY_CODES
+
+    class FakeVirtual:
+        def __init__(self):
+            self.sent = []
+
+        def send(self, events):
+            self.sent.append(list(events))
+
+    fake = FakeVirtual()
+    ex = actions_mod.ActionExecutor(fake, None, {})
+    meta = KEY_CODES["KEY_LEFTMETA"]
+    tab = KEY_CODES["KEY_TAB"]
+    # Super+Tab: modifiers press first, release in reverse order
+    combo = {"action": "keypress", "keys": ["KEY_LEFTMETA", "KEY_TAB"]}
+    ex.press(combo)
+    ex.release(combo)
+    assert fake.sent == [[(EV_KEY, meta, 1)], [(EV_KEY, tab, 1)],
+                         [(EV_KEY, tab, 0)], [(EV_KEY, meta, 0)]]
+    # Super alone (Gesture -> Super tap)
+    fake.sent.clear()
+    solo = {"action": "keypress", "keys": ["KEY_LEFTMETA"]}
+    ex.trigger(solo)
+    assert fake.sent == [[(EV_KEY, meta, 1)], [(EV_KEY, meta, 0)]]
+
+
 if __name__ == "__main__":
     fns = [(k, v) for k, v in sorted(globals().items())
            if k.startswith("test_") and callable(v)]

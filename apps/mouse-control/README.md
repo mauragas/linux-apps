@@ -81,12 +81,28 @@ around never doing that:
 
 ## Actions (per button / thumbwheel direction)
 
-`keypress` (key or combo, captured in the UI), `mouse_button`,
-`scroll` (axis ± steps), `set_dpi`, `cycle_dpi` (uses `dpi_cycle`),
-`toggle_smartshift`, `toggle_hires`, `change_host`
+`keypress` (single key or combination: capture it in the UI, pick a
+single key, and/or add modifiers with the Super/Ctrl/Alt/Shift toggles
+in the action editor — modifiers are sent first and released last),
+`mouse_button`, `scroll` (axis ± steps), `set_dpi`, `cycle_dpi`
+(uses `dpi_cycle`), `toggle_smartshift`, `toggle_hires`, `change_host`
 (previous/next/1–3), `command` (shell string — e.g.
 `pactl set-sink-volume @DEFAULT_SINK@ +1%`), or factory default
 (not diverted).
+
+For example, to make the Gesture button tap Super alone (open
+Activities on GNOME), or Super+Tab (switch apps), bind Gesture to a
+`keypress` action in the UI — toggle **Super** on, with no key (Super
+alone) or with Tab picked/captured (Super+Tab). By hand in
+`config.json` the same bindings are:
+
+```json
+"gesture": {"action": "keypress", "keys": ["KEY_LEFTMETA"]}
+"gesture": {"action": "keypress", "keys": ["Super", "KEY_TAB"]}
+```
+
+Friendly names (`Super`, `Ctrl`, `Alt`, `Shift`, `Tab`, …) are
+canonicalized to `KEY_*` names on load; unknown names are dropped.
 
 `command` actions run through your shell as your user whenever the
 button is pressed. `config.json` is therefore trusted input: anyone

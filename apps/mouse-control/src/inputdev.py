@@ -351,13 +351,20 @@ KEY_CODES = {
     "KEY_KP7": 71, "KEY_KP8": 72, "KEY_KP9": 73, "KEY_KPMINUS": 74,
     "KEY_KP4": 75, "KEY_KP5": 76, "KEY_KP6": 77, "KEY_KPPLUS": 78,
     "KEY_KP1": 79, "KEY_KP2": 80, "KEY_KP3": 81, "KEY_KP0": 82,
-    "KEY_KPDOT": 83, "KEY_F11": 87, "KEY_F12": 88, "KEY_SYSRQ": 99,
-    "KEY_RIGHTALT": 100, "KEY_HOME": 102, "KEY_UP": 103,
+    "KEY_KPDOT": 83, "KEY_102ND": 86, "KEY_F11": 87, "KEY_F12": 88,
+    "KEY_KPENTER": 96, "KEY_RIGHTCTRL": 97, "KEY_KPSLASH": 98,
+    "KEY_SYSRQ": 99, "KEY_RIGHTALT": 100, "KEY_HOME": 102, "KEY_UP": 103,
     "KEY_PAGEUP": 104, "KEY_LEFT": 105, "KEY_RIGHT": 106,
     "KEY_END": 107, "KEY_DOWN": 108, "KEY_PAGEDOWN": 109,
-    "KEY_INSERT": 110, "KEY_DELETE": 111, "KEY_PAUSE": 119,
+    "KEY_INSERT": 110, "KEY_DELETE": 111, "KEY_MACRO": 112,
+    "KEY_KPEQUAL": 117, "KEY_PAUSE": 119,
     "KEY_LEFTMETA": 125, "KEY_RIGHTMETA": 126, "KEY_COMPOSE": 127,
-    "KEY_MENU": 139,
+    "KEY_MENU": 139, "KEY_CALC": 140, "KEY_PROG1": 148, "KEY_PROG2": 149,
+    "KEY_WWW": 150, "KEY_BOOKMARKS": 156, "KEY_F13": 183, "KEY_F14": 184,
+    "KEY_F15": 185, "KEY_F16": 186, "KEY_F17": 187, "KEY_F18": 188,
+    "KEY_F19": 189, "KEY_F20": 190, "KEY_F21": 191, "KEY_F22": 192,
+    "KEY_F23": 193, "KEY_F24": 194, "KEY_PRINT": 210, "KEY_EMAIL": 215,
+    "KEY_BREAK": 411,
     # Consumer / media keys (what this app's defaults use)
     "KEY_MUTE": 113, "KEY_VOLUMEDOWN": 114, "KEY_VOLUMEUP": 115,
     "KEY_POWER": 116, "KEY_STOP": 128, "KEY_PLAYPAUSE": 164,
@@ -366,10 +373,149 @@ KEY_CODES = {
     "KEY_MEDIA": 226, "KEY_MAIL": 155, "KEY_SEARCH": 217,
     "KEY_BRIGHTNESSDOWN": 224, "KEY_BRIGHTNESSUP": 225,
     "KEY_KBDILLUMDOWN": 236, "KEY_KBDILLUMUP": 237,
+    "KEY_UNDO": 131, "KEY_COPY": 133, "KEY_PASTE": 135, "KEY_CUT": 137,
+    "KEY_REDO": 182,
 }
 CODE_TO_KEY = {}
 for _name, _code in KEY_CODES.items():
     CODE_TO_KEY.setdefault(_code, _name)
+
+# Modifiers, in the order combinations are built (Ctrl+Alt+Shift+Super+key).
+# The UI offers exactly these four as toggles; right-side variants snap to
+# their left-side toggle (no desktop shortcut distinguishes Super_L/R).
+MODIFIER_TOGGLES = (
+    ("KEY_LEFTCTRL", "Ctrl"),
+    ("KEY_LEFTALT", "Alt"),
+    ("KEY_LEFTSHIFT", "Shift"),
+    ("KEY_LEFTMETA", "Super"),
+)
+MODIFIER_ORDER = tuple(name for name, _label in MODIFIER_TOGGLES)
+MODIFIER_EQUIVALENT = {name: name for name in MODIFIER_ORDER}
+MODIFIER_EQUIVALENT.update({
+    "KEY_RIGHTCTRL": "KEY_LEFTCTRL",
+    "KEY_RIGHTALT": "KEY_LEFTALT",
+    "KEY_RIGHTSHIFT": "KEY_LEFTSHIFT",
+    "KEY_RIGHTMETA": "KEY_LEFTMETA",
+})
+
+# Friendly hand-written names accepted in config.json (canonicalized on
+# load): "Super", "Ctrl", "KEY_SUPER", "Super_L", "Escape", ...
+_KEY_ALIASES = {
+    "SUPER": "KEY_LEFTMETA", "META": "KEY_LEFTMETA", "WIN": "KEY_LEFTMETA",
+    "SUPER_L": "KEY_LEFTMETA", "SUPER_R": "KEY_RIGHTMETA",
+    "CTRL": "KEY_LEFTCTRL", "CONTROL": "KEY_LEFTCTRL",
+    "CTRL_L": "KEY_LEFTCTRL", "CONTROL_L": "KEY_LEFTCTRL",
+    "LCTRL": "KEY_LEFTCTRL",
+    "CTRL_R": "KEY_RIGHTCTRL", "CONTROL_R": "KEY_RIGHTCTRL",
+    "RCTRL": "KEY_RIGHTCTRL",
+    "ALT": "KEY_LEFTALT", "ALT_L": "KEY_LEFTALT", "LALT": "KEY_LEFTALT",
+    "ALT_R": "KEY_RIGHTALT", "RALT": "KEY_RIGHTALT",
+    "SHIFT": "KEY_LEFTSHIFT", "SHIFT_L": "KEY_LEFTSHIFT",
+    "LSHIFT": "KEY_LEFTSHIFT",
+    "SHIFT_R": "KEY_RIGHTSHIFT", "RSHIFT": "KEY_RIGHTSHIFT",
+    "ESC": "KEY_ESC", "ESCAPE": "KEY_ESC",
+    "RETURN": "KEY_ENTER",
+    "PRINTSCREEN": "KEY_SYSRQ", "PRINT_SCREEN": "KEY_SYSRQ",
+}
+
+
+def canonical_key_name(raw):
+    """Canonical KEY_* name for *raw* (any case, optional KEY_ prefix,
+    friendly aliases), or None when unknown/not a string."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip().upper()
+    if not text:
+        return None
+    if text in KEY_CODES:
+        return text
+    suffix = text[4:] if text.startswith("KEY_") else text
+    if ("KEY_" + suffix) in KEY_CODES:
+        return "KEY_" + suffix
+    return _KEY_ALIASES.get(suffix) or _KEY_ALIASES.get(text)
+
+
+def split_modifiers(keys):
+    """(modifiers in canonical order, body keys) for a key list.
+
+    Right-side modifiers collapse to their left-side toggle equivalent;
+    duplicates dropped, body order preserved.
+    """
+    mods, body = [], []
+    for name in keys or []:
+        equiv = MODIFIER_EQUIVALENT.get(name)
+        if equiv is not None:
+            if equiv not in mods:
+                mods.append(equiv)
+        elif name not in body:
+            body.append(name)
+    mods.sort(key=MODIFIER_ORDER.index)
+    return mods, body
+
+
+def combine_keys(modifiers, body):
+    """Full key list for a binding: toggled modifiers first (canonical
+    Ctrl+Alt+Shift+Super order, deduped), then the body keys. A lone
+    modifier as body (e.g. Super by itself) stays a lone modifier."""
+    mods, rest = split_modifiers(list(modifiers or []) + list(body or []))
+    return mods + rest
+
+
+_KEY_LABELS = {
+    "KEY_LEFTMETA": "Super", "KEY_RIGHTMETA": "Super (right)",
+    "KEY_LEFTCTRL": "Ctrl", "KEY_RIGHTCTRL": "Ctrl (right)",
+    "KEY_LEFTALT": "Alt", "KEY_RIGHTALT": "Alt (right)",
+    "KEY_LEFTSHIFT": "Shift", "KEY_RIGHTSHIFT": "Shift (right)",
+    "KEY_ESC": "Esc", "KEY_ENTER": "Enter", "KEY_SPACE": "Space",
+    "KEY_TAB": "Tab", "KEY_BACKSPACE": "Backspace",
+    "KEY_CAPSLOCK": "Caps Lock", "KEY_NUMLOCK": "Num Lock",
+    "KEY_SCROLLLOCK": "Scroll Lock", "KEY_SYSRQ": "Print Screen",
+    "KEY_PRINT": "Print", "KEY_BREAK": "Break", "KEY_PAUSE": "Pause",
+    "KEY_COMPOSE": "Compose", "KEY_MENU": "Menu",
+    "KEY_PAGEUP": "Page Up", "KEY_PAGEDOWN": "Page Down",
+    "KEY_LEFTBRACE": "[", "KEY_RIGHTBRACE": "]", "KEY_SEMICOLON": ";",
+    "KEY_APOSTROPHE": "'", "KEY_GRAVE": "`", "KEY_BACKSLASH": "\\",
+    "KEY_COMMA": ",", "KEY_DOT": ".", "KEY_SLASH": "/",
+    "KEY_MINUS": "-", "KEY_EQUAL": "=",
+    "KEY_KPASTERISK": "Keypad *", "KEY_KPPLUS": "Keypad +",
+    "KEY_KPMINUS": "Keypad -", "KEY_KPDOT": "Keypad .",
+    "KEY_KPENTER": "Keypad Enter", "KEY_KPSLASH": "Keypad /",
+    "KEY_KPEQUAL": "Keypad =", "KEY_102ND": "102nd key",
+    "KEY_VOLUMEUP": "Volume Up", "KEY_VOLUMEDOWN": "Volume Down",
+    "KEY_MUTE": "Mute", "KEY_PLAYPAUSE": "Play/Pause",
+    "KEY_NEXTSONG": "Next Song", "KEY_PREVIOUSSONG": "Previous Song",
+    "KEY_STOP": "Stop", "KEY_STOPCD": "Stop CD", "KEY_EJECTCD": "Eject",
+    "KEY_POWER": "Power", "KEY_BACK": "Back", "KEY_FORWARD": "Forward",
+    "KEY_MEDIA": "Media", "KEY_MAIL": "Mail", "KEY_SEARCH": "Search",
+    "KEY_BRIGHTNESSDOWN": "Brightness Down",
+    "KEY_BRIGHTNESSUP": "Brightness Up",
+    "KEY_KBDILLUMDOWN": "Keyboard Backlight Down",
+    "KEY_KBDILLUMUP": "Keyboard Backlight Up",
+    "KEY_UNDO": "Undo", "KEY_COPY": "Copy", "KEY_PASTE": "Paste",
+    "KEY_CUT": "Cut", "KEY_REDO": "Redo", "KEY_MACRO": "Macro",
+    "KEY_PROG1": "Program 1", "KEY_PROG2": "Program 2",
+    "KEY_WWW": "Browser", "KEY_BOOKMARKS": "Bookmarks",
+    "KEY_CALC": "Calculator", "KEY_EMAIL": "Email",
+}
+
+
+def key_label(name):
+    """Human-readable label for a KEY_* name (Super, Ctrl, A, F1, ...)."""
+    if name in _KEY_LABELS:
+        return _KEY_LABELS[name]
+    suffix = name[4:] if name.startswith("KEY_") else name
+    if len(suffix) == 1:
+        return suffix
+    if suffix.startswith("KP") and len(suffix) > 2:
+        return "Keypad " + suffix[2:]
+    if suffix.startswith("F") and suffix[1:].isdigit():
+        return suffix
+    return suffix.title()
+
+
+def keys_label(names):
+    """'Super + Tab' style rendering of a key list."""
+    return " + ".join(key_label(name) for name in names or [])
 
 # Mouse button names <-> evdev codes (for the mouse_button action)
 BUTTON_CODES = {

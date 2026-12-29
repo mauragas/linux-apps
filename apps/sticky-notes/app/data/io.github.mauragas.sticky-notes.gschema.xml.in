@@ -65,6 +65,17 @@
 			<summary>Note font</summary>
 			<description>Pango font description (e.g. &quot;Sans Bold 12&quot;) applied to note text. Empty means use the system default font</description>
 		</key>
+		<key name="snap-to-notes" type="b">
+			<default>true</default>
+			<summary>Snap notes together when dragging</summary>
+			<description>When a note is dragged or resized near another note or a screen edge, snap it into alignment and show alignment guides. Requires the GNOME Shell extension to take effect. Hold Ctrl during a drag to suspend snapping for that drag</description>
+		</key>
+		<key name="snap-gap" type="i">
+			<range min="0" max="64" />
+			<default>0</default>
+			<summary>Gap between snapped notes in pixels</summary>
+			<description>When a note tiles flush against another note, keep this many pixels between their edges. 0 means the edges touch exactly. Read by the GNOME Shell extension</description>
+		</key>
 		<key name="style-color-yellow" type="s">
 			<default>''</default>
 			<summary>Custom style 1 colors</summary>

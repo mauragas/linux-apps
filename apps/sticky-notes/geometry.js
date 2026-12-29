@@ -116,3 +116,306 @@ export function resolveMonitorIndex(savedMonitor, monitors, primaryIndex) {
 
     return primaryIndex;
 }
+
+// --- Snap / alignment guides -------------------------------------------------
+//
+// Pure candidate engine behind the extension's drag snapping (see the
+// "tiling stickiness" feature): given the dragged note's current frame rect,
+// the other notes' rects, and the monitor work area, decide the snapped rect
+// plus the guide lines / equal-spacing bands to draw. Axes are resolved
+// independently; only the best candidate per axis wins (Figma/Dockview
+// smart-guide behaviour).
+//
+// Engage/release hysteresis: a candidate engages within SNAP_ENGAGE_PX of
+// the raw (undragged-corrected) rect, but once engaged it is kept until the
+// raw rect moves more than SNAP_RELEASE_PX away — the asymmetric thresholds
+// stop the guide flickering at the snap boundary. Callers thread the returned
+// `active` back into the next call for the same drag.
+//
+// Candidate kinds, in tie-break priority order:
+//   adjacent      dragged edge flush against a neighbour's opposite edge,
+//                 offset by the configurable gap (tiling stickiness)
+//   align         dragged edge/centre == neighbour edge/centre
+//   spacing       dragged rect centred between two neighbours (equal gaps),
+//                 drawn as two bands with px labels
+//   workarea      dragged edge/centre == work-area edge/centre
+export const SNAP_ENGAGE_PX = 8;
+export const SNAP_RELEASE_PX = 12;
+
+const SNAP_KIND_PRIORITY = {adjacent: 0, align: 1, spacing: 2, workarea: 3};
+
+export function sanitizeSnapGap(gap) {
+    if (!Number.isFinite(gap))
+        return 0;
+    return Math.min(Math.max(Math.round(gap), 0), 64);
+}
+
+const axisStart = (r, axis) => (axis === 'x' ? r.x : r.y);
+const axisSize = (r, axis) => (axis === 'x' ? r.width : r.height);
+const axisCenter = (r, axis) => axisStart(r, axis) + axisSize(r, axis) / 2;
+const otherAxis = axis => (axis === 'x' ? 'y' : 'x');
+
+function overlaps(aStart, aSize, bStart, bSize) {
+    return aStart < bStart + bSize && bStart < aStart + aSize;
+}
+
+// Guide perpendicular span: union of the (snapped) dragged rect and the
+// target rect; work-area guides span only the dragged rect.
+function guideSpan(axis, snapped, target) {
+    const o = otherAxis(axis);
+    if (!target)
+        return {from: axisStart(snapped, o), to: axisStart(snapped, o) + axisSize(snapped, o)};
+    return {
+        from: Math.min(axisStart(snapped, o), axisStart(target, o)),
+        to: Math.max(axisStart(snapped, o) + axisSize(snapped, o),
+            axisStart(target, o) + axisSize(target, o)),
+    };
+}
+
+function makeCandidate(axis, kind, key, newStart, rect, snappedRect, target, bands = [], guideAt = null) {
+    const span = guideSpan(axis, snappedRect, target);
+    return {
+        axis, kind, key,
+        delta: newStart - axisStart(rect, axis),
+        badStart: newStart,
+        // Spacing wins draw bands, not a line; other kinds draw a line on the
+        // aligned edge (guideAt), which for end/centre probes is not newStart.
+        guide: bands.length ? null : {
+            orientation: axis === 'x' ? 'v' : 'h',
+            at: guideAt ?? newStart,
+            from: span.from,
+            to: span.to,
+            kind,
+        },
+        bands,
+    };
+}
+
+// Move-mode candidates for one axis: the dragged rect's start/centre/end
+// probes against every neighbour line and flush-adjacency offset.
+function moveCandidates(axis, rect, targets, workArea, gap, snappedRect) {
+    const out = [];
+    const size = axisSize(rect, axis);
+    const tKey = t => `${axisStart(t, axis)},${axisStart(t, otherAxis(axis))},${axisSize(t, axis)}`;
+
+    const add = (kind, key, newStart, target, guideAt = null) => {
+        if (!Number.isFinite(newStart))
+            return;
+        out.push(makeCandidate(axis, kind, key, Math.round(newStart), rect,
+            snappedRect, target, [], guideAt === null ? null : Math.round(guideAt)));
+    };
+
+    for (const t of targets) {
+        const tStart = axisStart(t, axis);
+        const tSize = axisSize(t, axis);
+        const tEnd = tStart + tSize;
+        // Flush adjacency (tiling): my start at their end + gap, my end at
+        // their start - gap.
+        add('adjacent', `adj-start:${tKey(t)}`, tEnd + gap, t, tEnd + gap);
+        add('adjacent', `adj-end:${tKey(t)}`, tStart - gap - size, t, tStart - gap);
+        // Alignment: starts, ends and centres coincide.
+        add('align', `align-start:${tKey(t)}`, tStart, t, tStart);
+        add('align', `align-end:${tKey(t)}`, tEnd - size, t, tEnd);
+        add('align', `align-center:${tKey(t)}`, axisCenter(t, axis) - size / 2, t, axisCenter(t, axis));
+    }
+
+    if (workArea) {
+        const wStart = axisStart(workArea, axis);
+        const wSize = axisSize(workArea, axis);
+        add('workarea', 'wa-start', wStart, null, wStart);
+        add('workarea', 'wa-end', wStart + wSize - size, null, wStart + wSize);
+        add('workarea', 'wa-center', wStart + wSize / 2 - size / 2, null, wStart + wSize / 2);
+    }
+
+    // Equal spacing: centred between a left pair-member and a right
+    // pair-member (other notes, or a work-area edge as a virtual member),
+    // requiring perpendicular overlap with both so it reads as one row/column.
+    const members = targets.map(t => ({
+        start: axisStart(t, axis), end: axisStart(t, axis) + axisSize(t, axis), rect: t,
+    }));
+    if (workArea) {
+        const wStart = axisStart(workArea, axis);
+        const wEnd = wStart + axisSize(workArea, axis);
+        const o = otherAxis(axis);
+        members.push(
+            {start: wStart - axisSize(workArea, axis), end: wStart,
+                rect: {x: axis === 'x' ? wStart - axisSize(workArea, axis) : axisStart(workArea, o),
+                       y: axis === 'y' ? wStart - axisSize(workArea, axis) : axisStart(workArea, o),
+                       width: axis === 'x' ? axisSize(workArea, axis) : axisSize(workArea, o),
+                       height: axis === 'y' ? axisSize(workArea, axis) : axisSize(workArea, o)}},
+            {start: wEnd, end: wEnd + axisSize(workArea, axis),
+                rect: {x: axis === 'x' ? wEnd : axisStart(workArea, o),
+                       y: axis === 'y' ? wEnd : axisStart(workArea, o),
+                       width: axis === 'x' ? axisSize(workArea, axis) : axisSize(workArea, o),
+                       height: axis === 'y' ? axisSize(workArea, axis) : axisSize(workArea, o)}});
+    }
+    const o = otherAxis(axis);
+    for (const L of members) {
+        for (const R of members) {
+            if (!(L.end < R.start))
+                continue;
+            if (!overlaps(axisStart(rect, o), axisSize(rect, o), axisStart(L.rect, o), axisSize(L.rect, o))
+                || !overlaps(axisStart(rect, o), axisSize(rect, o), axisStart(R.rect, o), axisSize(R.rect, o)))
+                continue;
+            const newStart = Math.round((L.end + R.start - size) / 2);
+            if (R.start - (newStart + size) < 0 || newStart - L.end < 0)
+                continue;
+            const gapA = newStart - L.end;
+            const gapB = R.start - (newStart + size);
+            const bands = [
+                {orientation: axis === 'x' ? 'v' : 'h', from: L.end, to: newStart,
+                    label: `${Math.round(gapA)}px`},
+                {orientation: axis === 'x' ? 'v' : 'h', from: newStart + size, to: R.start,
+                    label: `${Math.round(gapB)}px`},
+            ];
+            out.push(makeCandidate(axis, 'spacing',
+                `spacing:${L.end}:${R.start}:${axisStart(L.rect, o)}:${axisStart(R.rect, o)}`,
+                newStart, rect, snappedRect, null, bands));
+        }
+    }
+
+    return out;
+}
+
+// Resize-mode candidates for one axis: only the dragged edge is a probe; its
+// candidate positions are every neighbour edge/centre, both flush offsets,
+// and the work-area edges/centre.
+function resizeCandidates(axis, edge, rect, targets, workArea, gap) {
+    const start = axisStart(rect, axis);
+    const size = axisSize(rect, axis);
+    const end = start + size;
+    const edgePos = edge === 'end' ? end : start;
+    const out = [];
+
+    const add = (kind, key, newEdgePos, target) => {
+        if (!Number.isFinite(newEdgePos))
+            return;
+        const newStart = edge === 'end' ? start : Math.round(newEdgePos);
+        const newSize = edge === 'end' ? Math.round(newEdgePos) - start : end - Math.round(newEdgePos);
+        if (newSize < 1)
+            return;
+        const cand = makeCandidate(axis, kind, key, newStart, rect, rect, target);
+        cand.delta = Math.round(newEdgePos) - edgePos;
+        cand.badStart = newStart;
+        cand.newSize = newSize;
+        // Guide sits on the snapped edge itself.
+        cand.guide.at = Math.round(newEdgePos);
+        out.push(cand);
+    };
+
+    for (const t of targets) {
+        const tStart = axisStart(t, axis);
+        const tSize = axisSize(t, axis);
+        const tEnd = tStart + tSize;
+        const tk = `${tStart},${axisStart(t, otherAxis(axis))},${tSize}`;
+        add('adjacent', `adj-before:${tk}`, tStart - gap, t);
+        add('adjacent', `adj-after:${tk}`, tEnd + gap, t);
+        add('align', `align-start:${tk}`, tStart, t);
+        add('align', `align-center:${tk}`, axisCenter(t, axis), t);
+        add('align', `align-end:${tk}`, tEnd, t);
+    }
+    if (workArea) {
+        const wStart = axisStart(workArea, axis);
+        const wSize = axisSize(workArea, axis);
+        add('workarea', 'wa-start', wStart, null);
+        add('workarea', 'wa-center', wStart + wSize / 2, null);
+        add('workarea', 'wa-end', wStart + wSize, null);
+    }
+    return out;
+}
+
+function pickWinner(candidates, activeKey) {
+    if (activeKey) {
+        const held = candidates.find(c => c.key === activeKey
+            && Math.abs(c.delta) <= SNAP_RELEASE_PX);
+        if (held)
+            return held;
+    }
+    let best = null;
+    for (const c of candidates) {
+        if (Math.abs(c.delta) > SNAP_ENGAGE_PX)
+            continue;
+        if (!best
+            || Math.abs(c.delta) < Math.abs(best.delta)
+            || (Math.abs(c.delta) === Math.abs(best.delta)
+                && SNAP_KIND_PRIORITY[c.kind] < SNAP_KIND_PRIORITY[best.kind]))
+            best = c;
+    }
+    return best;
+}
+
+// Compute the snapped rect for a dragged/resized note.
+//
+// rect: current frame rect {x,y,width,height}.
+// options: {rects, workArea, gap, mode ('move'|'resize'),
+//           resizeEdges {x:'start'|'end'|null, y:'start'|'end'|null},
+//           active {x,y} from the previous call of the same drag}
+// Returns {rect, guides, bands, active, snapped:{x,y}}; on invalid input the
+// rect is returned untouched with no guides (never NaN-propagating).
+export function computeSnap(rect, options = {}) {
+    const none = {
+        rect, guides: [], bands: [], active: {x: null, y: null},
+        snapped: {x: false, y: false},
+    };
+    if (!isFiniteRect(rect))
+        return none;
+
+    const targets = (Array.isArray(options.rects) ? options.rects : []).filter(isFiniteRect);
+    const workArea = isFiniteRect(options.workArea)
+        && options.workArea.width > 0 && options.workArea.height > 0
+        ? options.workArea : null;
+    const gap = sanitizeSnapGap(options.gap);
+    const mode = options.mode === 'resize' ? 'resize' : 'move';
+    const edges = options.resizeEdges ?? {};
+    const active = options.active ?? {};
+
+    const snappedRect = {...rect};
+    const guides = [];
+    const bands = [];
+    const newActive = {x: null, y: null};
+    const snapped = {x: false, y: false};
+
+    for (const axis of ['x', 'y']) {
+        let candidates;
+        if (mode === 'resize') {
+            const edge = edges[axis];
+            if (edge !== 'start' && edge !== 'end')
+                continue;
+            candidates = resizeCandidates(axis, edge, rect, targets, workArea, gap);
+            // Resize candidates are expressed as edge deltas; normalise into
+            // start/size deltas for the shared picker/hysteresis logic by
+            // keeping delta as the edge movement (already set above).
+        } else {
+            candidates = moveCandidates(axis, rect, targets, workArea, gap, snappedRect);
+        }
+        const winner = pickWinner(candidates, active[axis]);
+        if (!winner)
+            continue;
+        newActive[axis] = winner.key;
+        snapped[axis] = true;
+        if (winner.guide)
+            guides.push(winner.guide);
+        bands.push(...winner.bands);
+        if (mode === 'resize') {
+            const edge = edges[axis];
+            if (edge === 'end') {
+                snappedRect[axis === 'x' ? 'width' : 'height'] = winner.newSize;
+            } else {
+                snappedRect[axis === 'x' ? 'x' : 'y'] = winner.badStart;
+                snappedRect[axis === 'x' ? 'width' : 'height'] = winner.newSize;
+            }
+        } else {
+            snappedRect[axis === 'x' ? 'x' : 'y'] = winner.badStart;
+        }
+    }
+
+    // A spacing band is only drawn while its axis actually snapped; winners
+    // already guarantee that, but drop degenerate (zero/negative) bands.
+    return {
+        rect: snappedRect,
+        guides,
+        bands: bands.filter(b => b.to > b.from),
+        active: newActive,
+        snapped,
+    };
+}

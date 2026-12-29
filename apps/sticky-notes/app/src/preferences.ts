@@ -374,6 +374,58 @@ export function show_preferences_window(application: Application) {
 
   page.add(notes_group);
 
+  // -- Arrangement (window snapping) --------------------------------------
+  // Dragging/resizing snapping itself lives in the GNOME Shell extension
+  // (a Wayland client cannot know or set absolute window positions); these
+  // rows only own the shared settings it reads. Without the extension they
+  // are inert, hence the subtitle.
+
+  const arrangement_group = new Adw.PreferencesGroup({
+    title: _("Arrangement"),
+    description: _(
+      "Snap a note to its neighbours while dragging. Hold Ctrl during a drag to move freely.",
+    ),
+  });
+
+  const snap_row = new Adw.SwitchRow({
+    title: _("Snap Notes Together"),
+    subtitle: _("Align and tile notes when dragging (requires the GNOME Shell extension)"),
+  });
+  settings.bind(
+    "snap-to-notes",
+    snap_row,
+    "active",
+    Gio.SettingsBindFlags.DEFAULT,
+  );
+  arrangement_group.add(snap_row);
+
+  const gap_row = new Adw.SpinRow({
+    title: _("Snap Gap"),
+    subtitle: _("Space kept between notes tiled edge-to-edge"),
+    adjustment: new Gtk.Adjustment({
+      lower: 0,
+      upper: 64,
+      step_increment: 1,
+      page_increment: 8,
+    }),
+    digits: 0,
+  });
+  gap_row.add_suffix(new Gtk.Label({ label: _("px"), css_classes: ["dim-label"] }));
+  settings.bind("snap-gap", gap_row, "value", Gio.SettingsBindFlags.DEFAULT);
+  arrangement_group.add(gap_row);
+
+  const sync_gap_sensitivity = () => {
+    gap_row.sensitive = settings.get_boolean("snap-to-notes");
+  };
+  sync_gap_sensitivity();
+  const snap_changed_id = settings.connect(
+    "changed::snap-to-notes",
+    sync_gap_sensitivity,
+  );
+  cleanups.push(() => settings.disconnect(snap_changed_id));
+
+  page.add(arrangement_group);
+
   // -- Text ---------------------------------------------------------------
 
   const text_group = new Adw.PreferencesGroup({

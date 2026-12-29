@@ -1,11 +1,15 @@
+import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 import Meta from 'gi://Meta';
+import St from 'gi://St';
 
 import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {
+    ALL_NOTES_WINDOW_TITLE,
     computeRelative,
+    computeSnap,
     isDefaultPlacementWindowTitle,
     rectFromRelative,
     rectsMatch,
@@ -34,6 +38,30 @@ const HOLD_TIMEOUT_MS = 6000;
 // from the first held window expires — whichever comes first.
 const BARRIER_TIMEOUT_MS = 3000;
 const SAVE_DEBOUNCE_MS = 1500;
+// --- Snap-to-notes while dragging (tiling stickiness + alignment guides) ---
+// Mutter owns the grabbed window and suppresses position-changed during a
+// grab on Wayland, so guides are driven by polling get_frame_rect() between
+// grab-op-begin/end (Forge does the same for live resize), and the snap
+// correction is applied once, on drop. Poll only runs during a grab.
+const SNAP_POLL_MS = 16;
+const SNAP_SETTINGS_ID = 'io.github.mauragas.sticky-notes';
+const SNAP_UNCONSTRAINED_FLAG = 1024;
+const GUIDE_LINE_STYLE = 'background-color: rgba(255, 56, 96, 0.95); border-radius: 1px;';
+const GUIDE_BAND_STYLE = 'background-color: rgba(255, 56, 96, 0.18);';
+const GUIDE_LABEL_STYLE = 'background-color: #ff3860; color: #ffffff;'
+    + ' border-radius: 8px; padding: 2px 6px; font-size: 10px;';
+const GUIDE_THICKNESS_PX = 2;
+// Grab-op -> dragged resize edge per axis (null = axis not being resized).
+const RESIZE_EDGE_BY_SUFFIX = {
+    NW: {x: 'start', y: 'start'},
+    N: {x: null, y: 'start'},
+    NE: {x: 'end', y: 'start'},
+    E: {x: 'end', y: null},
+    SE: {x: 'end', y: 'end'},
+    S: {x: null, y: 'end'},
+    SW: {x: 'start', y: 'end'},
+    W: {x: 'start', y: null},
+};
 const STATE_FILENAME = 'window-state.json';
 const DEBUG_LOGS = GLib.getenv('STICKY_NOTES_DEBUG') === '1'
     || GLib.getenv('STICKY_NOTES_ARRANGER_DEBUG') === '1';
@@ -81,6 +109,12 @@ export default class StickyNotesExtension extends Extension {
         this._barrierPending = new Set();
         this._barrierMatched = new Set();
         this._barrierGeneration = 0;
+        this._snapDrag = null;
+        this._snapOverlay = null;
+        this._snapSettings = {enabled: true, gap: 0};
+        this._snapGioSettings = null;
+        this._snapSettingsIds = [];
+        this._loadSnapSettings();
 
         this._log(`enabled — loaded ${Object.keys(this._savedState).length} saved positions`);
 
@@ -93,11 +127,40 @@ export default class StickyNotesExtension extends Extension {
         this._windowCreatedId = global.display.connect('window-created',
             (_display, window) => this._tryTrackWindow(window));
 
+        // grab-op-begin has a trailing sprite arg on newer Mutter and not on
+        // older; handlers only read (display, window, grabOp), which is safe
+        // for both arities.
+        this._grabBeginId = global.display.connect('grab-op-begin',
+            (_display, window, grabOp) => this._onSnapGrabBegin(window, grabOp));
+        this._grabEndId = global.display.connect('grab-op-end',
+            (_display, window, grabOp) => this._onSnapGrabEnd(window, grabOp));
+
         for (const w of this._getStickyWindows())
             this._onStickyWindowCreated(w);
     }
 
     disable() {
+        // Tear down any in-flight snap drag first: no poll timers or guide
+        // actors may outlive the extension.
+        this._teardownSnapDrag();
+        this._destroySnapOverlay();
+        if (this._grabBeginId) {
+            global.display.disconnect(this._grabBeginId);
+            this._grabBeginId = 0;
+        }
+        if (this._grabEndId) {
+            global.display.disconnect(this._grabEndId);
+            this._grabEndId = 0;
+        }
+        for (const id of this._snapSettingsIds ?? []) {
+            try {
+                this._snapGioSettings?.disconnect(id);
+            } catch (e) {
+                this._log(`snap settings disconnect ignored: ${e}`);
+            }
+        }
+        this._snapSettingsIds = [];
+        this._snapGioSettings = null;
         // Unhide any windows still held hidden for restore first, so
         // unloading never leaves a window invisible or its actor in
         // a half-hidden state for the shell to trip over.
@@ -540,6 +603,8 @@ export default class StickyNotesExtension extends Extension {
                 if (closingTitle)
                     this._restoredTitles.delete(closingTitle);
                 this._disconnectWindow(window, signals);
+                if (this._snapDrag?.window === window)
+                    this._teardownSnapDrag();
                 this._trackedWindows.delete(window);
                 this._restoreGraceUntil.delete(window);
                 this._heldHiddenWindows?.delete(window);
@@ -751,6 +816,317 @@ export default class StickyNotesExtension extends Extension {
             }
         }
         this._writeState(this._savedState);
+    }
+
+    // --- Snap-to-notes (tiling stickiness + alignment guides) ----------------
+
+    _refreshSnapSettings() {
+        if (!this._snapGioSettings)
+            return;
+        try {
+            this._snapSettings.enabled = this._snapGioSettings.get_boolean('snap-to-notes');
+        } catch (e) {
+            this._log(`snap-to-notes unreadable, keeping default: ${e}`);
+        }
+        try {
+            this._snapSettings.gap = this._snapGioSettings.get_int('snap-gap');
+        } catch (e) {
+            this._log(`snap-gap unreadable, keeping default: ${e}`);
+        }
+    }
+
+    _loadSnapSettings() {
+        try {
+            this._snapGioSettings = Gio.Settings.new(SNAP_SETTINGS_ID);
+        } catch (e) {
+            // App schema not installed (extension-only install): keep the
+            // built-in defaults (enabled, gap 0) for the session.
+            this._log(`snap settings schema unavailable, using defaults: ${e}`);
+            this._snapGioSettings = null;
+            return;
+        }
+        this._refreshSnapSettings();
+        this._snapSettingsIds = [
+            this._snapGioSettings.connect('changed::snap-to-notes',
+                () => this._refreshSnapSettings()),
+            this._snapGioSettings.connect('changed::snap-gap',
+                () => this._refreshSnapSettings()),
+        ];
+    }
+
+    _decodeSnapGrabOp(grabOp) {
+        const op = (grabOp ?? 0) & ~SNAP_UNCONSTRAINED_FLAG;
+        const ops = Meta.GrabOp;
+        if (op === ops.MOVING || op === ops.KEYBOARD_MOVING)
+            return {mode: 'move', edges: {x: null, y: null}};
+        for (const [suffix, edges] of Object.entries(RESIZE_EDGE_BY_SUFFIX)) {
+            if (op === ops[`RESIZING_${suffix}`] || op === ops[`KEYBOARD_RESIZING_${suffix}`])
+                return {mode: 'resize', edges};
+        }
+        return null;
+    }
+
+    _isSnapEligibleWindow(window) {
+        if (!window || !this._trackedWindows?.has(window)
+            || window.get_window_type() !== Meta.WindowType.NORMAL)
+            return false;
+        // The all-notes list window is not a note: never snap it or to it.
+        if (window.get_title() === ALL_NOTES_WINDOW_TITLE)
+            return false;
+        if (window.get_maximized?.())
+            return false;
+        if (this._isInRestoreGrace(window) || this._heldHiddenWindows?.has(window))
+            return false;
+        return true;
+    }
+
+    _onSnapGrabBegin(window, grabOp) {
+        if (this._snapDrag || !this._snapSettings?.enabled)
+            return;
+        const decoded = this._decodeSnapGrabOp(grabOp);
+        if (!decoded || !this._isSnapEligibleWindow(window))
+            return;
+        const drag = {
+            window,
+            mode: decoded.mode,
+            edges: decoded.edges,
+            active: {x: null, y: null},
+            result: null,
+            pollId: 0,
+        };
+        this._snapDrag = drag;
+        this._log(`snap drag begin: "${window.get_title() || '(no title)'}" mode=${drag.mode}`);
+        drag.pollId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, SNAP_POLL_MS, () => {
+            if (this._snapDrag !== drag)
+                return GLib.SOURCE_REMOVE;
+            if (!this._snapTick())
+                return GLib.SOURCE_REMOVE;
+            return GLib.SOURCE_CONTINUE;
+        });
+        this._snapTick();
+    }
+
+    _onSnapGrabEnd(window, _grabOp) {
+        const drag = this._snapDrag;
+        if (!drag)
+            return;
+        const applies = window === drag.window
+            && this._snapSettings?.enabled
+            && !this._snapCtrlHeld()
+            && this._trackedWindows?.has(window);
+        this._teardownSnapDrag();
+        if (!applies)
+            return;
+        try {
+            const frame = rectOf(window.get_frame_rect());
+            if (!Number.isFinite(frame.x) || frame.width <= 0 || frame.height <= 0)
+                return;
+            const {rects, workArea} = this._snapTargetsFor(window);
+            const result = computeSnap(frame, {
+                rects, workArea, gap: this._snapSettings.gap,
+                mode: drag.mode, resizeEdges: drag.edges, active: drag.active,
+            });
+            if ((result.snapped.x || result.snapped.y)
+                && !rectsMatch(frame, result.rect, 0)) {
+                this._log(`snap on drop: "${window.get_title() || ''}"`
+                    + ` -> x=${result.rect.x} y=${result.rect.y}`
+                    + ` w=${result.rect.width} h=${result.rect.height}`);
+                window.move_resize_frame(false, result.rect.x, result.rect.y,
+                    result.rect.width, result.rect.height);
+            }
+        } catch (e) {
+            this._log(`snap on drop failed: ${e}`);
+        }
+    }
+
+    _teardownSnapDrag() {
+        if (this._snapDrag?.pollId)
+            GLib.source_remove(this._snapDrag.pollId);
+        this._snapDrag = null;
+        this._hideSnapOverlay();
+    }
+
+    _snapCtrlHeld() {
+        try {
+            const [, , state] = global.get_pointer();
+            return !!(state & Clutter.ModifierType.CONTROL_MASK);
+        } catch (e) {
+            return false;
+        }
+    }
+
+    _snapTargetsFor(window) {
+        const rects = [];
+        const monitor = window.get_monitor();
+        const ws = global.workspace_manager.get_active_workspace();
+        for (const w of this._trackedWindows?.keys() ?? []) {
+            if (w === window || w.minimized
+                || w.get_window_type() !== Meta.WindowType.NORMAL
+                || w.get_title() === ALL_NOTES_WINDOW_TITLE
+                || w.get_monitor() !== monitor
+                || (ws && w.get_workspace() !== ws))
+                continue;
+            try {
+                const r = rectOf(w.get_frame_rect());
+                if (r.width > 0 && r.height > 0
+                    && [r.x, r.y, r.width, r.height].every(Number.isFinite))
+                    rects.push(r);
+            } catch (e) {
+                this._log(`snap target rect unavailable: ${e}`);
+            }
+        }
+        let workArea = null;
+        try {
+            const wa = ws?.get_work_area_for_monitor(monitor);
+            if (wa && wa.width > 0 && wa.height > 0)
+                workArea = rectOf(wa);
+        } catch (e) {
+            this._log(`snap work area unavailable: ${e}`);
+        }
+        return {rects, workArea};
+    }
+
+    // One poll tick. Returns false when the drag is over (window gone), which
+    // stops the poll source; grab-op-end remains the normal teardown path.
+    _snapTick() {
+        const drag = this._snapDrag;
+        if (!drag)
+            return false;
+        const {window} = drag;
+        if (!this._trackedWindows?.has(window)) {
+            this._teardownSnapDrag();
+            return false;
+        }
+        if (this._snapCtrlHeld()) {
+            drag.result = null;
+            drag.active = {x: null, y: null};
+            this._hideSnapOverlay();
+            return true;
+        }
+        let frame = null;
+        try {
+            frame = rectOf(window.get_frame_rect());
+        } catch (e) {
+            this._log(`snap frame rect unavailable: ${e}`);
+            return true;
+        }
+        if (!frame || frame.width <= 0 || frame.height <= 0
+            || ![frame.x, frame.y, frame.width, frame.height].every(Number.isFinite))
+            return true;
+        const {rects, workArea} = this._snapTargetsFor(window);
+        const result = computeSnap(frame, {
+            rects, workArea, gap: this._snapSettings.gap,
+            mode: drag.mode, resizeEdges: drag.edges, active: drag.active,
+        });
+        drag.result = result;
+        drag.active = result.active;
+        this._showSnapOverlay(result);
+        return true;
+    }
+
+    _ensureSnapOverlay() {
+        if (this._snapOverlay)
+            return this._snapOverlay;
+        const makeBin = style => {
+            const actor = new St.Bin({reactive: false, style});
+            actor.visible = false;
+            global.stage.add_child(actor);
+            return actor;
+        };
+        const overlay = {
+            // One guide per axis at most (computeSnap guarantees this).
+            lines: [makeBin(GUIDE_LINE_STYLE), makeBin(GUIDE_LINE_STYLE)],
+            // Two spacing bands per axis at most.
+            bands: [makeBin(GUIDE_BAND_STYLE), makeBin(GUIDE_BAND_STYLE),
+                makeBin(GUIDE_BAND_STYLE), makeBin(GUIDE_BAND_STYLE)],
+            labels: [],
+        };
+        for (let i = 0; i < 4; i++) {
+            const label = new St.Label({reactive: false, style: GUIDE_LABEL_STYLE});
+            label.visible = false;
+            global.stage.add_child(label);
+            overlay.labels.push(label);
+        }
+        this._snapOverlay = overlay;
+        return overlay;
+    }
+
+    _placeSnapActor(actor, x, y, width, height) {
+        if (width <= 0 || height <= 0) {
+            actor.visible = false;
+            return;
+        }
+        actor.set_position(Math.round(x), Math.round(y));
+        actor.set_size(Math.round(width), Math.round(height));
+        actor.visible = true;
+        actor.raise_top();
+    }
+
+    _showSnapOverlay(result) {
+        const overlay = this._ensureSnapOverlay();
+        for (const actor of [...overlay.lines, ...overlay.bands, ...overlay.labels])
+            actor.visible = false;
+
+        result.guides.forEach((g, i) => {
+            const actor = overlay.lines[i];
+            if (!actor)
+                return;
+            if (g.orientation === 'v')
+                this._placeSnapActor(actor, g.at - GUIDE_THICKNESS_PX / 2, g.from,
+                    GUIDE_THICKNESS_PX, g.to - g.from);
+            else
+                this._placeSnapActor(actor, g.from, g.at - GUIDE_THICKNESS_PX / 2,
+                    g.to - g.from, GUIDE_THICKNESS_PX);
+        });
+
+        const snapped = result.rect;
+        result.bands.forEach((b, i) => {
+            const actor = overlay.bands[i];
+            const label = overlay.labels[i];
+            if (!actor || !label)
+                return;
+            let x, y, w, h;
+            if (b.orientation === 'v') {
+                x = b.from; y = snapped.y; w = b.to - b.from; h = snapped.height;
+            } else {
+                x = snapped.x; y = b.from; w = snapped.width; h = b.to - b.from;
+            }
+            this._placeSnapActor(actor, x, y, w, h);
+            label.text = b.label;
+            let labelW = (b.label.length * 7) + 16;
+            try {
+                const [, natural] = label.get_preferred_width(-1);
+                if (natural > 0)
+                    labelW = natural;
+            } catch (e) {
+                // Fall back to the width estimate above.
+            }
+            const labelH = 18;
+            this._placeSnapActor(label,
+                x + (w - labelW) / 2, y + (h - labelH) / 2, labelW, labelH);
+        });
+    }
+
+    _hideSnapOverlay() {
+        if (!this._snapOverlay)
+            return;
+        for (const actor of [...this._snapOverlay.lines, ...this._snapOverlay.bands,
+            ...this._snapOverlay.labels])
+            actor.visible = false;
+    }
+
+    _destroySnapOverlay() {
+        if (!this._snapOverlay)
+            return;
+        for (const actor of [...this._snapOverlay.lines, ...this._snapOverlay.bands,
+            ...this._snapOverlay.labels]) {
+            try {
+                actor.destroy();
+            } catch (e) {
+                this._log(`snap overlay destroy ignored: ${e}`);
+            }
+        }
+        this._snapOverlay = null;
     }
 
     _loadState() {

@@ -133,6 +133,22 @@ Launch **Sticky Notes** from the applications menu. `-n` opens a new note,
 for autostart). Position saving (with the extension) is automatic —
 arrange your notes and stop moving them.
 
+### Snapping & alignment guides
+
+With the extension enabled, dragging (or resizing) a note near another note
+or a screen edge shows alignment guides while you drag — the note's
+top/bottom/sides/centres lining up with a neighbour's, a note tiling flush
+against a neighbour's edge, or a note centred with equal gaps between two
+neighbours (with the gap size labelled). Let go and the note snaps into
+that alignment; snapped positions are saved like any other placement.
+Hold **Ctrl** during a drag to suspend snapping for that drag and place the
+note freely. Preferences → Arrangement can turn snapping off and set the
+gap (in px) kept between notes tiled edge-to-edge (default 0: edges touch).
+Snapping considers only other notes on the same monitor and workspace,
+plus the monitor's work-area edges, and needs the extension — a Wayland
+client cannot read or set absolute window positions, so without the
+extension the Preferences → Arrangement rows have no effect.
+
 `STICKY_NOTES_DEBUG=1` in the GNOME Shell environment enables verbose
 extension logs.
 

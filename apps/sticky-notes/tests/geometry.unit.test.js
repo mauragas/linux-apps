@@ -2,6 +2,8 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 
 import {
+    ARRANGE_MIN_PX,
+    computeArrangeLayout,
     computeRelative,
     computeSnap,
     isDefaultPlacementWindowTitle,
@@ -397,4 +399,89 @@ test('snap resize: corner guide spans reach the snapped corner', () => {
     const h = res.guides.find(g => g.orientation === 'h');
     assert.equal(h.at, 500);
     assert.equal(h.to, 700);
+});
+
+// --- computeArrangeLayout -------------------------------------------------------
+
+const size = (width, height) => ({width, height});
+const inside = (r, wa) => r.x >= wa.x && r.y >= wa.y
+    && r.x + r.width <= wa.x + wa.width && r.y + r.height <= wa.y + wa.height;
+
+test('arrange: ARRANGE_MIN_PX matches the 120px schema/preferences floor', () => {
+    assert.equal(ARRANGE_MIN_PX, 120);
+});
+
+test('arrange: empty or invalid input yields no rects', () => {
+    assert.deepEqual(computeArrangeLayout([], WA, 0), []);
+    assert.deepEqual(computeArrangeLayout(null, WA, 0), []);
+    assert.deepEqual(computeArrangeLayout([size(200, 200)], null, 0), []);
+    assert.deepEqual(computeArrangeLayout([size(200, 200)], rect(0, 0, 0, 100), 0), []);
+});
+
+test('arrange: a single note is centred in the work area at natural size', () => {
+    const res = computeArrangeLayout([size(300, 200)], WA, 0);
+    assert.deepEqual(res, [rect(810, 420, 300, 200)]);
+});
+
+test('arrange: notes are laid out in input order in one row when they fit', () => {
+    const res = computeArrangeLayout(
+        [size(300, 300), size(300, 300), size(300, 300), size(300, 300)], WA, 0);
+    // Fewest rows wins: 4 columns x 1 row, centred as a block.
+    assert.deepEqual(res, [
+        rect(360, 370, 300, 300), rect(660, 370, 300, 300),
+        rect(960, 370, 300, 300), rect(1260, 370, 300, 300),
+    ]);
+});
+
+test('arrange: the snap gap separates tiled notes', () => {
+    const res = computeArrangeLayout([size(200, 120), size(200, 120)], WA, 10);
+    assert.deepEqual(res, [rect(755, 460, 200, 120), rect(965, 460, 200, 120)]);
+});
+
+test('arrange: heterogeneous sizes keep input order and per-note sizes', () => {
+    const res = computeArrangeLayout([size(200, 120), size(300, 150)], WA, 0);
+    assert.deepEqual(res, [rect(710, 445, 200, 120), rect(910, 445, 300, 150)]);
+});
+
+test('arrange: non-finite sizes fall back to the minimum size', () => {
+    const res = computeArrangeLayout([{width: NaN, height: Infinity}], WA, 0);
+    assert.deepEqual(res, [rect(900, 460, ARRANGE_MIN_PX, ARRANGE_MIN_PX)]);
+});
+
+test('arrange: oversized naturals are clamped to the work area', () => {
+    const res = computeArrangeLayout([size(5000, 5000)], WA, 0);
+    assert.deepEqual(res, [rect(0, 0, WA.width, WA.height)]);
+});
+
+test('arrange: when naturals do not fit, notes shrink uniformly onto the screen', () => {
+    const wa = rect(0, 0, 700, 500);
+    const res = computeArrangeLayout(
+        [size(400, 300), size(400, 300), size(400, 300), size(400, 300)], wa, 0);
+    assert.equal(res.length, 4);
+    for (const r of res) {
+        assert.ok(inside(r, wa), `rect inside work area: ${JSON.stringify(r)}`);
+        assert.ok(r.width < 400 && r.height < 300, 'shrunk below natural size');
+        assert.equal(r.width, res[0].width, 'uniform scale');
+        assert.equal(r.height, res[0].height, 'uniform scale');
+    }
+    // 2x2 grid at the fitted scale: two distinct rows.
+    assert.equal(new Set(res.map(r => r.y)).size, 2);
+});
+
+test('arrange: minimum-size notes that still cannot fit are clamped on-screen', () => {
+    const wa = rect(0, 0, 300, 300);
+    const res = computeArrangeLayout(
+        Array.from({length: 10}, () => size(200, 200)), wa, 0);
+    assert.equal(res.length, 10);
+    for (const r of res) {
+        assert.ok(inside(r, wa), `rect inside work area: ${JSON.stringify(r)}`);
+        assert.equal(r.width, ARRANGE_MIN_PX);
+        assert.equal(r.height, ARRANGE_MIN_PX);
+    }
+});
+
+test('arrange: work-area offset is honoured when centring', () => {
+    const wa = rect(2560, 701, 1920, 1040);
+    const res = computeArrangeLayout([size(300, 200)], wa, 0);
+    assert.deepEqual(res, [rect(2560 + 810, 701 + 420, 300, 200)]);
 });

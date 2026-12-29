@@ -3,12 +3,13 @@ import Gtk from "gi://Gtk?version=4.0";
 import Adw from "gi://Adw";
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
+import Pango from "gi://Pango";
 
 import { find } from "linkifyjs";
 
 import { Application } from "./application.js";
 import { StyleSelector } from "./styleselector.js";
-import { confirm_delete, Note, setStyleClass, Style } from "./util.js";
+import { confirm_delete, Note, settings, setStyleClass, Style } from "./util.js";
 import { WriteableStickyNote } from "./view.js";
 
 interface WindowSignals extends Adw.ApplicationWindow.SignalSignatures {
@@ -113,6 +114,71 @@ export class Window extends Adw.ApplicationWindow {
 
     const popover = this._menu_button.get_popover() as Gtk.PopoverMenu;
     popover.add_child(this.selector, "notestyleswitcher");
+  }
+
+  /**
+   * Smallest window size that shows the whole note text without
+   * scrolling at the current font (used by "Arrange All Notes"):
+   * the text width is the widest unwrapped line clamped to
+   * [120, default-note-width] (short notes shrink to their longest
+   * line; long lines wrap at the preferred width instead of making
+   * a huge thin note), and the height is the Pango layout height at
+   * that width plus the text margins and this window's non-text
+   * chrome (header/footer bars), measured from current allocations.
+   * The 120 floor must stay in sync with the schema range minimum,
+   * preferences.ts, and ARRANGE_MIN_PX in geometry.js.
+   */
+  natural_content_size() {
+    const MIN_PX = 120;
+    let preferred_width = MIN_PX;
+    try {
+      preferred_width = settings.get_int("default-note-width");
+    } catch {
+      // Schema unavailable: keep the floor as both bounds.
+    }
+    preferred_width = Math.max(MIN_PX, preferred_width);
+
+    const layout = this._text.create_pango_layout(this._text.buffer.text);
+    const [natural_width] = layout.get_size();
+    const target_text_width = Math.min(
+      preferred_width,
+      Math.max(MIN_PX, Math.round(natural_width / Pango.SCALE)),
+    );
+
+    layout.set_width(target_text_width * Pango.SCALE);
+    const [, logical] = layout.get_extents();
+    const text_height = Math.ceil(
+      (logical ? logical.height : layout.get_size()[1]) / Pango.SCALE,
+    );
+
+    // Chrome = everything in this window that is not the text view
+    // (header bar, formatting toolbar, window frame allocations).
+    // Allocations are 0 before first realization; clamp at 0 then.
+    const chrome_width = Math.max(
+      0,
+      this.get_allocated_width() - this._text.get_allocated_width(),
+    );
+    const chrome_height = Math.max(
+      0,
+      this.get_allocated_height() - this._text.get_allocated_height(),
+    );
+
+    return {
+      width: Math.max(
+        MIN_PX,
+        target_text_width +
+          this._text.left_margin +
+          this._text.right_margin +
+          chrome_width,
+      ),
+      height: Math.max(
+        MIN_PX,
+        text_height +
+          this._text.top_margin +
+          this._text.bottom_margin +
+          chrome_height,
+      ),
+    };
   }
 
   last_revealer = false;

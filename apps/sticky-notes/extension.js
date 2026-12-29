@@ -8,6 +8,7 @@ import {Extension} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {
     ALL_NOTES_WINDOW_TITLE,
+    computeArrangeLayout,
     computeRelative,
     computeSnap,
     isDefaultPlacementWindowTitle,
@@ -851,7 +852,112 @@ export default class StickyNotesExtension extends Extension {
                 () => this._refreshSnapSettings()),
             this._snapGioSettings.connect('changed::snap-gap',
                 () => this._refreshSnapSettings()),
+            this._snapGioSettings.connect('changed::arrange-request',
+                () => this._onArrangeRequested()),
         ];
+    }
+
+    // --- Arrange all notes ----------------------------------------------------
+    //
+    // The app (which can measure note text but, on Wayland, cannot move
+    // windows) writes each open note's natural fit-text size to the
+    // `arrange-data` setting and bumps `arrange-request`; this handler
+    // lays the notes out centred on the primary monitor and moves them,
+    // then echoes the request id in `arrange-handled` so the app can
+    // tell "extension present" apart from "no extension installed".
+    _onArrangeRequested() {
+        const settings = this._snapGioSettings;
+        if (!settings || !this._trackedWindows)
+            return;
+        let requestId;
+        try {
+            requestId = settings.get_int('arrange-request');
+        } catch (e) {
+            this._log(`arrange-request unreadable: ${e}`);
+            return;
+        }
+        try {
+            this._applyArrange(settings);
+        } catch (e) {
+            this._log(`arrange failed: ${e}`);
+        }
+        // Echo even when nothing matched or the payload was unusable:
+        // the echo only certifies the extension is alive.
+        try {
+            settings.set_int('arrange-handled', requestId);
+        } catch (e) {
+            this._log(`arrange-handled echo failed: ${e}`);
+        }
+    }
+
+    _applyArrange(settings) {
+        let entries;
+        try {
+            entries = JSON.parse(settings.get_string('arrange-data') || '[]');
+        } catch (e) {
+            this._log(`arrange payload unreadable: ${e}`);
+            return;
+        }
+        if (!Array.isArray(entries))
+            return;
+        // Keep only well-formed entries: sizes must not propagate
+        // NaN/undefined geometry into move_resize_frame (see _loadState).
+        const sizes = entries
+            .filter(e => e && typeof e.title === 'string'
+                && Number.isFinite(e.width) && Number.isFinite(e.height)
+                && e.width > 0 && e.height > 0)
+            .map(e => ({title: e.title, width: e.width, height: e.height}));
+        if (sizes.length === 0)
+            return;
+
+        const ws = global.workspace_manager.get_active_workspace();
+        const primary = global.display.get_primary_monitor();
+        const wa = ws ? ws.get_work_area_for_monitor(primary) : null;
+        if (!wa || wa.width <= 0 || wa.height <= 0)
+            return;
+
+        const candidates = this._getStickyWindows().filter(w =>
+            w.get_title() !== ALL_NOTES_WINDOW_TITLE
+            && (!ws || w.get_workspace() === ws)
+            && !this._heldHiddenWindows?.has(w)
+            && !(typeof w.is_grabbed === 'function' && w.is_grabbed()));
+
+        // Match payload entries (store order) to windows by title —
+        // the only identity the extension has (see README limitations).
+        // Duplicate titles consume queued windows in payload order.
+        const used = new Set();
+        const matched = [];
+        for (const entry of sizes) {
+            const win = candidates.find(w =>
+                !used.has(w) && w.get_title() === entry.title);
+            if (!win)
+                continue;
+            used.add(win);
+            matched.push({window: win, size: entry});
+        }
+        if (matched.length === 0)
+            return;
+
+        const rects = computeArrangeLayout(
+            matched.map(m => m.size), rectOf(wa), this._snapSettings.gap);
+        if (rects.length !== matched.length)
+            return;
+
+        matched.forEach(({window}, i) => {
+            const rect = rects[i];
+            try {
+                if (window.get_maximized?.())
+                    window.unmaximize(Meta.MaximizeFlags.BOTH);
+                this._log(`arrange: "${window.get_title() || ''}"`
+                    + ` -> x=${rect.x} y=${rect.y} w=${rect.width} h=${rect.height}`);
+                window.move_resize_frame(false, rect.x, rect.y,
+                    rect.width, rect.height);
+            } catch (e) {
+                this._log(`arrange move failed: ${e}`);
+            }
+        });
+        // position-changed/size-changed handlers persist the new layout.
+        this._queueSave();
     }
 
     _decodeSnapGrabOp(grabOp) {

@@ -149,6 +149,30 @@ plus the monitor's work-area edges, and needs the extension — a Wayland
 client cannot read or set absolute window positions, so without the
 extension the Preferences → Arrangement rows have no effect.
 
+### Arranging all notes
+
+The note menu and the All Notes menu both have an **Arrange All Notes**
+item (under Preferences). It gathers every currently open note (closed
+notes stay closed) into a single grid centred on the primary monitor,
+in the order the notes were last modified, with the Preferences → Snap
+Gap spacing between tiles. Each note is first sized to the smallest
+window that shows its full text without scrolling (short notes shrink
+to their longest line; long lines wrap at your default note width).
+Notes always stay inside the screen: if the natural sizes do not all
+fit, they are scaled down uniformly (down to a 120px minimum) until
+the grid fits, so a very long note may scroll again rather than spill
+off-screen.
+
+Like snapping, arranging needs the GNOME Shell extension — only the
+extension can move and resize windows on Wayland. Without it (app-only
+install, or the extension disabled), Arrange All Notes shows a dialog
+saying so instead of silently doing nothing. Minimized notes and
+notes on other workspaces are left where they are. Arranged positions
+are saved like any other placement and restored on the next launch.
+As with position restore, notes sharing the same first line share a
+title and are matched to windows by that title, so their sizes may be
+swapped between them.
+
 `STICKY_NOTES_DEBUG=1` in the GNOME Shell environment enables verbose
 extension logs.
 

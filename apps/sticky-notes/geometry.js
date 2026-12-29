@@ -425,3 +425,157 @@ export function computeSnap(rect, options = {}) {
         snapped,
     };
 }
+
+// --- Arrange all notes --------------------------------------------------------
+//
+// Pure layout engine behind "Arrange All Notes": given each open note's
+// natural (fit-text) size, the primary monitor's work area, and the snap
+// gap, produce one rect per note forming a single grid block centred in
+// the work area. Notes keep their natural size whenever the whole grid
+// fits; otherwise every note is scaled down uniformly (never below
+// ARRANGE_MIN_PX) until it fits — on-screen always wins over no-scroll.
+// If even minimum-size notes cannot all fit, the grid is clamped into
+// the work area (overlap tolerated) rather than spilling off-screen.
+// Returns [] on invalid input; never returns NaN geometry.
+export const ARRANGE_MIN_PX = 120;
+
+// Keep in sync with the default-note-width/height range minimum in
+// app/data/io.github.mauragas.sticky-notes.gschema.xml.in, the size
+// SpinRow lower bounds in app/src/preferences.ts, and MIN_PX in
+// Window.natural_content_size (app/src/window.ts).
+function clampArrangeSize(value, workAreaSize) {
+    const min = Math.min(ARRANGE_MIN_PX, workAreaSize);
+    const v = Number.isFinite(value) ? Math.round(value) : ARRANGE_MIN_PX;
+    return Math.min(workAreaSize, Math.max(min, v));
+}
+
+export function computeArrangeLayout(sizes, workArea, gap = 0) {
+    if (!Array.isArray(sizes) || sizes.length === 0
+        || !isFiniteRect(workArea)
+        || workArea.width <= 0 || workArea.height <= 0)
+        return [];
+
+    const g = sanitizeSnapGap(gap);
+    const naturals = sizes.map(s => ({
+        width: clampArrangeSize(s?.width, workArea.width),
+        height: clampArrangeSize(s?.height, workArea.height),
+    }));
+
+    const scaledAt = scale => naturals.map(s => ({
+        width: clampArrangeSize(s.width * scale, workArea.width),
+        height: clampArrangeSize(s.height * scale, workArea.height),
+    }));
+
+    // Grid metrics for a candidate column count at the given size list.
+    function layoutFor(list, cols) {
+        let totalW = 0;
+        let totalH = 0;
+        let rowW = 0;
+        let rowH = 0;
+        for (let i = 0; i < list.length; i++) {
+            if (i > 0 && i % cols === 0) {
+                totalW = Math.max(totalW, rowW);
+                totalH += rowH + (totalH > 0 ? g : 0);
+                rowW = 0;
+                rowH = 0;
+            }
+            if (i > 0 && i % cols !== 0)
+                rowW += g;
+            rowW += list[i].width;
+            rowH = Math.max(rowH, list[i].height);
+        }
+        totalW = Math.max(totalW, rowW);
+        totalH += rowH + ((list.length > cols && totalH > 0) ? g : 0);
+        return {
+            cols,
+            totalW,
+            totalH,
+            fits: totalW <= workArea.width && totalH <= workArea.height,
+        };
+    }
+
+    // Best fitting column count for a size list: fewest rows wins,
+    // then most columns (widest block). Null when nothing fits.
+    function bestFit(list) {
+        let best = null;
+        for (let cols = 1; cols <= list.length; cols++) {
+            const lay = layoutFor(list, cols);
+            if (!lay.fits)
+                continue;
+            const rows = Math.ceil(list.length / cols);
+            if (!best || rows < best.rows
+                || (rows === best.rows && cols > best.cols))
+                best = {...lay, rows};
+        }
+        return best;
+    }
+
+    let list = naturals;
+    let chosen = bestFit(list);
+
+    if (!chosen) {
+        // Uniform shrink: binary-search the largest scale whose grid fits.
+        let lo = 0;
+        let hi = 1;
+        let bestList = null;
+        let bestLayout = null;
+        for (let iter = 0; iter < 24; iter++) {
+            const mid = (lo + hi) / 2;
+            const scaled = scaledAt(mid);
+            const fit = bestFit(scaled);
+            if (fit) {
+                bestList = scaled;
+                bestLayout = fit;
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        if (bestLayout) {
+            list = bestList;
+            chosen = bestLayout;
+        } else {
+            // Terminal fallback: minimum sizes, as many columns as the
+            // work area admits; placement clamps every rect inside
+            // (overlap allowed, off-screen never).
+            list = naturals.map(() => ({
+                width: clampArrangeSize(ARRANGE_MIN_PX, workArea.width),
+                height: clampArrangeSize(ARRANGE_MIN_PX, workArea.height),
+            }));
+            const cols = Math.max(1,
+                Math.floor((workArea.width + g) / (list[0].width + g)));
+            chosen = {...layoutFor(list, cols), rows: Math.ceil(list.length / cols)};
+        }
+    }
+
+    const cols = chosen.cols;
+    const originX = workArea.x + Math.max(0, Math.round((workArea.width - chosen.totalW) / 2));
+    const originY = workArea.y + Math.max(0, Math.round((workArea.height - chosen.totalH) / 2));
+
+    const rects = [];
+    let x = originX;
+    let y = originY;
+    let rowH = 0;
+    for (let i = 0; i < list.length; i++) {
+        if (i > 0 && i % cols === 0) {
+            x = originX;
+            y += rowH + g;
+            rowH = 0;
+        } else if (i > 0) {
+            x += g;
+        }
+        const w = list[i].width;
+        const h = list[i].height;
+        rowH = Math.max(rowH, h);
+        // Clamp fully inside the work area (no-op when the grid fits;
+        // only the terminal fallback actually needs it).
+        rects.push({
+            x: Math.min(Math.max(x, workArea.x), workArea.x + workArea.width - w),
+            y: Math.min(Math.max(y, workArea.y), workArea.y + workArea.height - h),
+            width: w,
+            height: h,
+        });
+        x += w;
+    }
+    return rects;
+}

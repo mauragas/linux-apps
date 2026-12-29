@@ -77,6 +77,29 @@
 			<summary>Gap between snapped notes in pixels</summary>
 			<description>When a note tiles flush against another note, keep this many pixels between their edges. 0 means the edges touch exactly. Read by the GNOME Shell extension</description>
 		</key>
+		<!-- Arrange-all-notes request/echo handshake with the GNOME Shell
+		     extension: the app writes arrange-data (JSON [{title,width,height}])
+		     then bumps arrange-request; the extension lays the notes out and
+		     echoes the id in arrange-handled. No echo within ~1.5s means the
+		     extension is absent/disabled.
+		     Min note size for arranging (120) must stay in sync with the
+		     default-note-width/height range min above, the lower bound in
+		     app/src/preferences.ts, and ARRANGE_MIN_PX in geometry.js -->
+		<key name="arrange-request" type="i">
+			<default>0</default>
+			<summary>Arrange notes request counter</summary>
+			<description>Incremented by the app to ask the GNOME Shell extension to arrange all open notes. Read by the extension</description>
+		</key>
+		<key name="arrange-data" type="s">
+			<default>''</default>
+			<summary>Arrange notes payload</summary>
+			<description>JSON array of {title,width,height} natural sizes written by the app before bumping arrange-request. Read by the GNOME Shell extension</description>
+		</key>
+		<key name="arrange-handled" type="i">
+			<default>0</default>
+			<summary>Arrange notes handled counter</summary>
+			<description>Echoed by the GNOME Shell extension with the arrange-request id it last applied. Read by the app</description>
+		</key>
 		<key name="style-color-yellow" type="s">
 			<default>''</default>
 			<summary>Custom style 1 colors</summary>

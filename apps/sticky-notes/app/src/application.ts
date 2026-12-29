@@ -26,6 +26,7 @@ export class Application extends Adw.Application {
   // show-all-notes=false, the running batch timer, and the
   // app-quit latch.
   private _quitting = false;
+  private _arrange_poll_timer = 0;
   private _pending_closed_notes = new Map<string, Note>();
   private _all_notes_pending_close = false;
   private _close_batch_timer = 0;
@@ -210,6 +211,10 @@ export class Application extends Adw.Application {
       GLib.source_remove(this._close_batch_timer);
       this._close_batch_timer = 0;
     }
+    if (this._arrange_poll_timer) {
+      GLib.source_remove(this._arrange_poll_timer);
+      this._arrange_poll_timer = 0;
+    }
     this.save();
 
     super.vfunc_shutdown();
@@ -287,6 +292,7 @@ export class Application extends Adw.Application {
     });
     add_action("about", () => this.show_about());
     add_action("preferences", () => this.show_preferences());
+    add_action("arrange-notes", () => this.arrange_all_notes());
     add_action("new-note", () => this.new_note());
     add_action("cycle", () => this.cycle_linear());
     add_action("cycle-reverse", () => this.cycle_reverse());
@@ -413,6 +419,102 @@ export class Application extends Adw.Application {
 
   show_preferences() {
     show_preferences_window(this);
+  }
+
+  /**
+   * Ask the GNOME Shell extension to arrange all currently open
+   * notes into a centered grid on the primary monitor, each at its
+   * fit-text natural size. A Wayland client cannot move/resize
+   * windows to absolute rects itself, so this only measures natural
+   * sizes (`Window.natural_content_size`), hands them to the
+   * extension over GSettings (`arrange-data`, then the
+   * `arrange-request` counter it reacts to), and waits briefly for
+   * the extension to echo the id in `arrange-handled`. No echo
+   * means the extension is absent/disabled (app-only installs):
+   * tell the user instead of failing silently.
+   */
+  arrange_all_notes() {
+    if (this.note_windows.length === 0) return;
+
+    const entries: { title: string; width: number; height: number }[] = [];
+    // Store (modified) order, so the grid order is deterministic
+    // regardless of the order windows were opened in.
+    this.foreach_note((note) => {
+      const win = this.get_note_window(note.uuid);
+      if (!win) return;
+      const size = win.natural_content_size();
+      // Persist the target size now: close-request would rewrite it
+      // from the allocated size, but a quit-from-dash shutdown save
+      // must already carry the arranged size.
+      note.width = size.width;
+      note.height = size.height;
+      // Mirror the window-title binding in window.ts.
+      entries.push({
+        title: note.title ? note.title : _("Sticky Note"),
+        width: size.width,
+        height: size.height,
+      });
+    });
+    if (entries.length === 0) return;
+
+    let request_id: number;
+    try {
+      // Data first: the extension reacts to the request counter.
+      settings.set_string("arrange-data", JSON.stringify(entries));
+      request_id = settings.get_int("arrange-request") + 1;
+      settings.set_int("arrange-request", request_id);
+    } catch (error) {
+      console.error(error);
+      this.show_arrange_requires_extension_dialog();
+      return;
+    }
+
+    if (this._arrange_poll_timer) {
+      GLib.source_remove(this._arrange_poll_timer);
+      this._arrange_poll_timer = 0;
+    }
+    let attempts = 0;
+    this._arrange_poll_timer = GLib.timeout_add(
+      GLib.PRIORITY_DEFAULT,
+      100,
+      () => {
+        let handled = -1;
+        try {
+          handled = settings.get_int("arrange-handled");
+        } catch {
+          handled = -1;
+        }
+        if (handled === request_id) {
+          this._arrange_poll_timer = 0;
+          return GLib.SOURCE_REMOVE;
+        }
+        if (++attempts >= 15) {
+          this._arrange_poll_timer = 0;
+          this.show_arrange_requires_extension_dialog();
+          return GLib.SOURCE_REMOVE;
+        }
+        return GLib.SOURCE_CONTINUE;
+      },
+    );
+  }
+
+  private show_arrange_requires_extension_dialog() {
+    const parent =
+      this.get_active_window() ??
+      this.window ??
+      this.note_windows[0] ??
+      undefined;
+    const dialog = Adw.MessageDialog.new(
+      parent as Gtk.Window,
+      _("Arrange Requires the Extension"),
+      _(
+        "Arranging notes needs the GNOME Shell extension, which moves and resizes windows on your behalf. Install Sticky Notes with ./install.sh to get both the app and the extension.",
+      ),
+    );
+    dialog.add_response("ok", _("OK"));
+    dialog.set_default_response("ok");
+    dialog.set_close_response("ok");
+    dialog.present();
   }
 
   show_about() {

@@ -1,0 +1,802 @@
+#!/usr/bin/env python3
+"""Razer Cooling Pad: GTK4/libadwaita status and actions panel.
+
+Thin GUI over the existing CLI backends that live next to this file
+(installed together in ~/.local/lib/razer-cooling-pad/):
+
+- ``razer_cooling_pad.py`` -- wrapper: ``apply`` / ``shutdown`` / ``probe``
+- ``cooling-pad-hid.py`` -- helper: ``fan-status`` / ``thermal-status`` and
+  the one-shot ``set-fan-percent`` / ``set-brightness-percent`` /
+  ``set-static-color`` commands
+
+There is no config file and no setting of the daemon's own tunables here.
+While the profile daemon runs it owns the fan percent (20%, or 30% under
+sustained heat) and the LED color (red while the fan is off, bright green
+while running), so the one-shot controls below take effect only with the
+service stopped; with it running they are normalized back within a poll.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from collections import deque
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Sequence
+
+APP_ID = "io.github.mauragas.razer-cooling-pad"
+WRAPPER_NAME = "razer_cooling_pad.py"
+HELPER_NAME = "cooling-pad-hid.py"
+JsonDict = dict[str, object]
+Runner = Callable[[Sequence[str]], subprocess.CompletedProcess[str]]
+
+try:  # GUI toolkit is optional for the (testable) backend logic below.
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    from gi.repository import Adw, Gdk, GLib, Gtk  # noqa: E402
+
+    HAVE_GUI = True
+except Exception:  # noqa: BLE001 - fall back to CLI error in main()
+    Adw = None  # type: ignore[assignment]
+    Gdk = None  # type: ignore[assignment]
+    GLib = None  # type: ignore[assignment]
+    Gtk = None  # type: ignore[assignment]
+    HAVE_GUI = False
+
+# Mirrors PAD_OFF_RGB / PAD_ON_RGB in cooling-pad-hid.py: while the daemon
+# runs, the watcher drives the LEDs to exactly these colors, and there is
+# no protocol readback for the current static color.
+PAD_OFF_RGB = (255, 0, 0)
+PAD_ON_RGB = (0, 255, 0)
+# Matches the daemon's own watch poll (WATCH_POLL_SECONDS in the helper).
+AUTO_REFRESH_SECONDS = 5
+
+
+def default_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(argv, capture_output=True, text=True, check=False)
+
+
+def parse_result(
+    command: str, completed: subprocess.CompletedProcess[str]
+) -> JsonDict:
+    """Parse a backend JSON reply, mirroring razer_cooling_pad.py."""
+    stdout = completed.stdout.strip()
+    stderr = completed.stderr.strip()
+    payload: JsonDict
+    if not stdout:
+        payload = {
+            "ok": False,
+            "error": stderr or f"Command {command} returned no JSON output.",
+        }
+    else:
+        try:
+            parsed = json.loads(stdout)
+        except json.JSONDecodeError:
+            payload = {
+                "ok": False,
+                "error": f"Command {command} did not return valid JSON.",
+                "stdout": stdout,
+            }
+        else:
+            payload = parsed if isinstance(parsed, dict) else {
+                "ok": False,
+                "error": f"Command {command} returned unexpected JSON data.",
+            }
+
+    if completed.returncode != 0:
+        payload = {
+            **payload,
+            "ok": False,
+            "error": str(
+                payload.get("error")
+                or stderr
+                or stdout
+                or f"Command {command} failed."
+            ),
+        }
+    payload.setdefault("exitCode", completed.returncode)
+    return payload
+
+
+def error_message(payload: JsonDict) -> str | None:
+    if payload.get("ok") is True:
+        return None
+    errors = payload.get("errors")
+    if isinstance(errors, list) and errors:
+        return "; ".join(str(item) for item in errors)
+    error = payload.get("error")
+    return str(error) if error else "Unknown error."
+
+
+def clamp_percent(value: float) -> int:
+    return max(0, min(100, round(value)))
+
+
+def clamp_byte(value: float) -> int:
+    return max(0, min(255, round(value)))
+
+
+@dataclass(frozen=True)
+class CoolingPadClient:
+    """Calls the wrapper/helper CLIs that sit next to this file."""
+
+    base_dir: Path | None = None
+    runner: Runner = default_runner
+
+    def __post_init__(self) -> None:
+        if self.base_dir is None:
+            object.__setattr__(
+                self, "base_dir", Path(__file__).resolve().parent
+            )
+
+    @property
+    def wrapper_path(self) -> Path:
+        assert self.base_dir is not None
+        return self.base_dir / WRAPPER_NAME
+
+    @property
+    def helper_path(self) -> Path:
+        assert self.base_dir is not None
+        return self.base_dir / HELPER_NAME
+
+    def _invoke(self, script: Path, command: str, *args: object) -> JsonDict:
+        argv = [
+            sys.executable,
+            str(script),
+            command,
+            *(str(arg) for arg in args),
+        ]
+        return parse_result(command, self.runner(argv))
+
+    def probe(self) -> JsonDict:
+        return self._invoke(self.wrapper_path, "probe")
+
+    def fan_status(self) -> JsonDict:
+        return self._invoke(self.helper_path, "fan-status")
+
+    def thermal_status(self) -> JsonDict:
+        return self._invoke(self.helper_path, "thermal-status")
+
+    def status(self) -> JsonDict:
+        return self._invoke(self.helper_path, "status")
+
+    def apply_profile(self) -> JsonDict:
+        return self._invoke(self.wrapper_path, "apply")
+
+    def shutdown(self) -> JsonDict:
+        return self._invoke(self.wrapper_path, "shutdown")
+
+    def set_fan_percent(self, percent: float) -> JsonDict:
+        return self._invoke(
+            self.helper_path, "set-fan-percent", clamp_percent(percent)
+        )
+
+    def set_brightness_percent(self, percent: float) -> JsonDict:
+        return self._invoke(
+            self.helper_path, "set-brightness-percent", clamp_percent(percent)
+        )
+
+    def set_static_color(self, red: float, green: float, blue: float) -> JsonDict:
+        return self._invoke(
+            self.helper_path,
+            "set-static-color",
+            clamp_byte(red),
+            clamp_byte(green),
+            clamp_byte(blue),
+        )
+
+
+def _yes_no(value: object) -> str:
+    return "yes" if value is True else "no"
+
+
+def _percent_or_none(payload: JsonDict) -> int | None:
+    value = payload.get("percent")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return clamp_percent(value)
+
+
+def current_fan_percent(fan_status: JsonDict, thermal_status: JsonDict) -> int | None:
+    """Commanded fan % from fan-status, falling back to the actual %."""
+    if fan_status.get("fanStatusKnown") is True:
+        percent = _percent_or_none(fan_status)
+        if percent is not None:
+            return percent
+    return _percent_or_none(thermal_status)
+
+
+def current_brightness_percent(status: JsonDict) -> int | None:
+    """Brightness % read back by the helper's ``status`` command."""
+    value = status.get("brightnessPercent")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return clamp_percent(value)
+
+
+def current_color(fan_status: JsonDict, thermal_status: JsonDict) -> tuple[int, int, int] | None:
+    """LED color the daemon watcher is currently driving, if it is running.
+
+    The protocol has no static-color readback; while the keepalive daemon
+    runs the watcher sets PAD_OFF_RGB when the pad is off and PAD_ON_RGB
+    while the fan runs, so that state is the current color. With no daemon
+    the last one-shot color is unknowable from here (None = leave picker).
+    """
+    if fan_status.get("keepaliveActive") is not True:
+        return None
+    if thermal_status.get("padOff") is True:
+        return PAD_OFF_RGB
+    if thermal_status.get("padOff") is False:
+        return PAD_ON_RGB
+    return None
+
+
+TEMP_CHART_MAX_C = 100.0
+TEMP_CHART_MAX_SAMPLES = 60
+TEMP_WARN_MARGIN_C = 10.0
+KIND_COLORS: dict[str, tuple[float, float, float]] = {
+    "cpu": (1.0, 0.55, 0.25),
+    "gpu": (0.30, 0.65, 1.0),
+    "ssd": (0.20, 0.85, 0.45),
+}
+DEFAULT_KIND_COLOR = (0.75, 0.75, 0.75)
+
+
+def kind_color(kind: str) -> tuple[float, float, float]:
+    return KIND_COLORS.get(kind, DEFAULT_KIND_COLOR)
+
+
+def bar_fraction(celsius: float) -> float:
+    return max(0.0, min(1.0, celsius / TEMP_CHART_MAX_C))
+
+
+def temp_level(celsius: float, threshold: float | None) -> str:
+    """CSS level class suffix: ok / warn (within margin) / hot (at limit)."""
+    if threshold is None:
+        return "ok"
+    if celsius >= threshold:
+        return "hot"
+    if celsius >= threshold - TEMP_WARN_MARGIN_C:
+        return "warn"
+    return "ok"
+
+
+def chart_y(celsius: float, height: float) -> float:
+    return height * (1.0 - bar_fraction(celsius))
+
+
+CHART_TOP_PAD = 9
+CHART_BOTTOM_PAD = 9
+
+
+def chart_y_padded(celsius: float, height: float) -> float:
+    """chart_y inset by top/bottom pads so 0/100 labels are not clipped."""
+    top = float(CHART_TOP_PAD)
+    bottom = max(top + 1.0, height - CHART_BOTTOM_PAD)
+    return bottom - bar_fraction(celsius) * (bottom - top)
+
+
+# Y-axis labels drawn at the left of the chart, over this padding.
+CHART_GRID_TEMPS = (0, 25, 50, 75, 100)
+CHART_LEFT_PAD = 36
+CHART_RIGHT_PAD = 4
+
+
+def plot_area(width: int) -> tuple[float, float]:
+    """(x0, x1) of the drawable plot inside the chart widget."""
+    return float(CHART_LEFT_PAD), float(max(CHART_LEFT_PAD + 1, width - CHART_RIGHT_PAD))
+
+
+@dataclass
+class TempHistory:
+    """Rolling temperature samples for the live chart (one per refresh)."""
+
+    maxlen: int = TEMP_CHART_MAX_SAMPLES
+    samples: deque[dict[str, float]] = field(init=False, default_factory=deque)
+
+    def __post_init__(self) -> None:
+        self.samples = deque(maxlen=self.maxlen)
+
+    def __len__(self) -> int:
+        return len(self.samples)
+
+    def add(self, readings: object) -> None:
+        if not isinstance(readings, list):
+            return
+        sample: dict[str, float] = {}
+        for reading in readings:
+            if not isinstance(reading, dict):
+                continue
+            celsius = reading.get("celsius")
+            if isinstance(celsius, bool) or not isinstance(celsius, (int, float)):
+                continue
+            kind = str(reading.get("kind") or "temp")
+            label = str(reading.get("label") or kind)
+            sample[f"{kind}:{label}"] = float(celsius)
+        if sample:
+            self.samples.append(sample)
+
+    def series_keys(self) -> list[str]:
+        keys: list[str] = []
+        for sample in self.samples:
+            for key in sample:
+                if key not in keys:
+                    keys.append(key)
+        return keys
+
+
+def format_summary(
+    probe: JsonDict,
+    fan_status: JsonDict,
+    thermal_status: JsonDict,
+    status: JsonDict | None = None,
+) -> str:
+    """One-line status summary shown above the temperature widgets."""
+    parts = [
+        f"Detected: {_yes_no(probe.get('present') is True)}",
+        f"Daemon: {_yes_no(fan_status.get('keepaliveActive') is True)}",
+        f"Pad off: {_yes_no(thermal_status.get('padOff') is True)}",
+    ]
+    if fan_status.get("fanStatusKnown") is True:
+        parts.append(
+            f"Fan: {fan_status.get('percent')}% ({fan_status.get('rpm')} RPM)"
+        )
+    brightness = (
+        current_brightness_percent(status) if isinstance(status, dict) else None
+    )
+    if brightness is not None:
+        parts.append(f"Brightness: {brightness}%")
+    return " · ".join(parts)
+
+
+def format_status(
+    probe: JsonDict,
+    fan_status: JsonDict,
+    thermal_status: JsonDict,
+    status: JsonDict | None = None,
+) -> list[str]:
+    """Human-readable status lines from the three status payloads."""
+    lines: list[str] = []
+
+    present = probe.get("present") is True
+    lines.append(f"Pad detected (USB): {_yes_no(present)}")
+    if present:
+        lines.append(
+            "HID access (writable / readable): "
+            f"{_yes_no(probe.get('writable'))} / {_yes_no(probe.get('readable'))}"
+        )
+
+    if fan_status.get("fanStatusKnown") is True:
+        lines.append(
+            "Fan: "
+            f"{fan_status.get('percent')}% ({fan_status.get('rpm')} RPM)"
+        )
+    elif present:
+        lines.append(f"Fan status unknown: {fan_status.get('fanReadError') or fan_status.get('error') or 'unavailable'}")
+
+    lines.append(
+        f"Profile daemon (keepalive): {_yes_no(fan_status.get('keepaliveActive'))}"
+    )
+
+    brightness = (
+        current_brightness_percent(status) if isinstance(status, dict) else None
+    )
+    if brightness is not None:
+        lines.append(f"Brightness: {brightness}%")
+
+    readings = thermal_status.get("readings")
+    if isinstance(readings, list) and readings:
+        lines.append("Temperatures:")
+        for reading in readings:
+            if isinstance(reading, dict):
+                lines.append(
+                    f"  {reading.get('kind', '?')} {reading.get('label', '')}: "
+                    f"{reading.get('celsius')}°C"
+                )
+        thresholds = thermal_status.get("thresholds")
+        if isinstance(thresholds, dict):
+            lines.append(
+                "Overheat thresholds (pad off): "
+                + ", ".join(
+                    f"{kind} {value}°C" for kind, value in thresholds.items()
+                )
+            )
+    else:
+        lines.append("Temperatures: no sensors readable")
+
+    lines.append(
+        "Pad off: "
+        + ("yes" if thermal_status.get("padOff") is True else "no")
+    )
+    return lines
+
+
+def build_window(client: CoolingPadClient) -> object:
+    """Build the GTK window. Caller must have HAVE_GUI checked."""
+    window = Adw.ApplicationWindow(title="Razer Cooling Pad")
+    # Width fixed, height natural: the window hugs its content instead of
+    # stretching the chart area to fill an oversized default height.
+    window.set_default_size(520, -1)
+
+    # Normal window chrome: header bar with title and window buttons
+    # (minimize/maximize/close), like mouse-control's main window.
+    toolbar = Adw.ToolbarView()
+    header_bar = Adw.HeaderBar()
+    header_bar.set_decoration_layout(":minimize,maximize,close")
+    toolbar.add_top_bar(header_bar)
+    window.set_content(toolbar)
+
+    content = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    content.set_margin_top(12)
+    content.set_margin_bottom(12)
+    content.set_margin_start(12)
+    content.set_margin_end(12)
+    toolbar.set_content(content)
+
+    refresh_button = Gtk.Button(label="Refresh")
+    header_bar.pack_end(refresh_button)
+
+    css = Gtk.CssProvider()
+    css.load_from_data(
+        b"""
+        progressbar.temp-ok progress { background-color: #33d17a; }
+        progressbar.temp-warn progress { background-color: #f5c211; }
+        progressbar.temp-hot progress { background-color: #e01b24; }
+        progressbar trough { min-height: 10px; border-radius: 5px; }
+        """
+    )
+    display = Gdk.Display.get_default()
+    if display is not None:
+        Gtk.StyleContext.add_provider_for_display(
+            display, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+    summary_label = Gtk.Label(label="Loading…")
+    summary_label.set_xalign(0)
+    summary_label.set_wrap(True)
+    content.append(summary_label)
+
+    temps_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    content.append(temps_box)
+
+    history = TempHistory()
+    last_thresholds: dict[str, float] = {}
+
+    def draw_chart(
+        _area: Gtk.DrawingArea, ctx: object, width: int, height: int, _user_data: object = None
+    ) -> None:
+        plot_left, plot_right = plot_area(width)
+        plot_width = plot_right - plot_left
+        # Plot background so the chart area reads as a diagram, not empty space.
+        ctx.set_source_rgba(0.5, 0.5, 0.5, 0.10)
+        ctx.rectangle(plot_left, 0, plot_width, height)
+        ctx.fill()
+        # Gridlines every 25 degrees, with temperature labels on the left.
+        ctx.set_line_width(1)
+        ctx.set_source_rgba(0.5, 0.5, 0.5, 0.25)
+        for temp in CHART_GRID_TEMPS:
+            y = chart_y_padded(temp, height)
+            ctx.move_to(plot_left, y)
+            ctx.line_to(plot_right, y)
+            ctx.stroke()
+        ctx.set_font_size(10)
+        ctx.select_font_face("Sans", 0, 0)
+        ctx.set_source_rgba(0.65, 0.65, 0.65, 0.95)
+        for temp in CHART_GRID_TEMPS:
+            y = chart_y_padded(temp, height)
+            label = f"{temp}°"
+            extents = ctx.text_extents(label)
+            ctx.move_to(plot_left - 5 - extents.width, y + extents.height / 2)
+            ctx.show_text(label)
+        # Dashed overheat thresholds.
+        ctx.set_source_rgba(0.9, 0.3, 0.3, 0.7)
+        ctx.set_dash([4, 4])
+        for value in sorted(set(last_thresholds.values())):
+            y = chart_y_padded(value, height)
+            ctx.move_to(plot_left, y)
+            ctx.line_to(plot_right, y)
+            ctx.stroke()
+        ctx.set_dash([])
+        # One polyline per sensor series, latest sample at the right edge.
+        samples = list(history.samples)
+        if not samples or width <= 0:
+            return
+        step = plot_width / max(TEMP_CHART_MAX_SAMPLES - 1, 1)
+        series_x0 = plot_right - step * (len(samples) - 1)
+        kind_seen: dict[str, int] = {}
+        for key in history.series_keys():
+            kind = key.split(":", 1)[0]
+            occurrence = kind_seen.get(kind, 0)
+            kind_seen[kind] = occurrence + 1
+            red, green, blue = kind_color(kind)
+            alpha = 1.0 if occurrence == 0 else 0.55
+            ctx.set_source_rgba(red, green, blue, alpha)
+            ctx.set_line_width(2)
+            started = False
+            for index, sample in enumerate(samples):
+                value = sample.get(key)
+                if value is None:
+                    started = False
+                    continue
+                x = series_x0 + index * step
+                y = chart_y_padded(value, height)
+                if started:
+                    ctx.line_to(x, y)
+                else:
+                    ctx.move_to(x, y)
+                    started = True
+            ctx.stroke()
+
+    chart = Gtk.DrawingArea()
+    chart.set_size_request(-1, 140)
+    chart.set_vexpand(False)
+    chart.set_valign(Gtk.Align.START)
+    chart.set_draw_func(draw_chart, None)
+    content.append(chart)
+
+    legend = Gtk.Label(
+        label=(
+            '<span color="#ff8c40">● CPU</span>  '
+            '<span color="#4da6ff">● GPU</span>  '
+            '<span color="#33d98c">● SSD</span>'
+        ),
+        use_markup=True,
+    )
+    legend.set_xalign(0)
+    content.append(legend)
+
+    def update_temps(thermal: JsonDict) -> None:
+        while True:
+            child = temps_box.get_first_child()
+            if child is None:
+                break
+            temps_box.remove(child)
+
+        thresholds = thermal.get("thresholds")
+        if isinstance(thresholds, dict):
+            last_thresholds.clear()
+            for kind, value in thresholds.items():
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    last_thresholds[str(kind)] = float(value)
+
+        readings = thermal.get("readings")
+        if not isinstance(readings, list) or not readings:
+            temps_box.append(Gtk.Label(label="No temperature sensors readable"))
+            return
+
+        for reading in readings:
+            if not isinstance(reading, dict):
+                continue
+            celsius = reading.get("celsius")
+            if isinstance(celsius, bool) or not isinstance(celsius, (int, float)):
+                continue
+            kind = str(reading.get("kind") or "temp")
+            label = str(reading.get("label") or kind)
+            threshold = last_thresholds.get(kind)
+
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            name = Gtk.Label(label=f"{kind.upper()} {label}")
+            name.set_width_chars(14)
+            name.set_xalign(0)
+            row.append(name)
+
+            bar = Gtk.ProgressBar()
+            bar.set_hexpand(True)
+            bar.set_fraction(bar_fraction(float(celsius)))
+            bar.add_css_class(f"temp-{temp_level(float(celsius), threshold)}")
+            row.append(bar)
+
+            value_text = f"{float(celsius):.1f}°C"
+            if threshold is not None:
+                shown = int(threshold) if threshold == int(threshold) else threshold
+                value_text += f" / {shown}°C"
+            value = Gtk.Label(label=value_text)
+            value.set_width_chars(14)
+            value.set_xalign(0)
+            row.append(value)
+            temps_box.append(row)
+
+    result_label = Gtk.Label(label="")
+    result_label.set_xalign(0)
+    result_label.set_wrap(True)
+    content.append(result_label)
+
+    def show_result(prefix: str, payload: JsonDict) -> None:
+        message = error_message(payload)
+        if message is None:
+            result_label.set_text(f"{prefix}: OK")
+        else:
+            result_label.set_text(f"{prefix}: {message}")
+
+    # Controls the user has edited since the last refresh/apply are not
+    # overwritten by auto-refresh; applying (or Apply/Shutdown) clears this.
+    dirty = {"fan": False, "brightness": False, "color": False}
+    updating = {"active": False}
+
+    def set_scale(scale: Gtk.Scale, key: str, value: int | None) -> None:
+        if value is None or dirty[key]:
+            return
+        updating["active"] = True
+        try:
+            scale.set_value(value)
+        finally:
+            updating["active"] = False
+
+    def refresh(_button: Gtk.Button | None = None) -> None:
+        probe = client.probe()
+        fan = client.fan_status()
+        thermal = client.thermal_status()
+        status = client.status()
+        first_error = (
+            error_message(probe)
+            or (
+                error_message(thermal)
+                if thermal.get("padOff") is not True
+                and not thermal.get("readings")
+                and thermal.get("error")
+                else None
+            )
+        )
+        summary_label.set_text(format_summary(probe, fan, thermal, status))
+        update_temps(thermal)
+        history.add(thermal.get("readings"))
+        chart.queue_draw()
+        if first_error:
+            result_label.set_text(first_error)
+
+        # Seed controls with current device values (unless user-edited).
+        set_scale(fan_scale, "fan", current_fan_percent(fan, thermal))
+        set_scale(
+            brightness_scale,
+            "brightness",
+            current_brightness_percent(status),
+        )
+        color = current_color(fan, thermal)
+        if color is not None and not dirty["color"]:
+            updating["active"] = True
+            try:
+                rgba = Gdk.RGBA()
+                rgba.red = color[0] / 255
+                rgba.green = color[1] / 255
+                rgba.blue = color[2] / 255
+                rgba.alpha = 1.0
+                color_button.set_rgba(rgba)
+            finally:
+                updating["active"] = False
+
+    refresh_button.connect("clicked", refresh)
+
+    def run_profile_action(prefix: str, action: Callable[[], JsonDict]) -> None:
+        show_result(prefix, action())
+        for key in dirty:
+            dirty[key] = False
+        refresh()
+
+    actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    apply_button = Gtk.Button(label="Apply default profile")
+    apply_button.connect(
+        "clicked",
+        lambda _b: run_profile_action("Apply", client.apply_profile),
+    )
+    shutdown_button = Gtk.Button(label="Shutdown")
+    shutdown_button.connect(
+        "clicked",
+        lambda _b: run_profile_action("Shutdown", client.shutdown),
+    )
+    actions.append(apply_button)
+    actions.append(shutdown_button)
+    content.append(actions)
+
+    content.append(
+        Gtk.Label(
+            label=(
+                "While the daemon runs it overrides fan % (20 / 30) and "
+                "lighting color (red off, green on). One-shot controls "
+                "below stick only with the service stopped."
+            ),
+            wrap=True,
+        )
+    )
+
+    def scale_row(
+        label_text: str, key: str, action: Callable[[int], JsonDict]
+    ) -> tuple[Gtk.Box, Gtk.Scale]:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        row.append(Gtk.Label(label=label_text))
+        scale = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        scale.set_hexpand(True)
+        row.append(scale)
+        value_label = Gtk.Label(label="—")
+        value_label.set_width_chars(4)
+        row.append(value_label)
+
+        def on_changed(_scale: Gtk.Scale) -> None:
+            value_label.set_text(f"{int(scale.get_value())}%")
+            if not updating["active"]:
+                dirty[key] = True
+
+        scale.connect("value-changed", on_changed)
+
+        def apply_scale(_b: Gtk.Button) -> None:
+            dirty[key] = False
+            show_result(label_text, action(int(scale.get_value())))
+            refresh()
+
+        button = Gtk.Button(label="Apply")
+        button.connect("clicked", apply_scale)
+        row.append(button)
+        return row, scale
+
+    fan_row, fan_scale = scale_row("Fan %", "fan", client.set_fan_percent)
+    content.append(fan_row)
+    brightness_row, brightness_scale = scale_row(
+        "Brightness %", "brightness", client.set_brightness_percent
+    )
+    content.append(brightness_row)
+
+    color_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+    color_row.append(Gtk.Label(label="Static color"))
+    color_button = Gtk.ColorButton()
+    color_row.append(color_button)
+
+    def on_color_set(_button: Gtk.ColorButton) -> None:
+        if not updating["active"]:
+            dirty["color"] = True
+
+    color_button.connect("color-set", on_color_set)
+
+    def apply_color(_b: Gtk.Button) -> None:
+        rgba = color_button.get_rgba()
+        dirty["color"] = False
+        show_result(
+            "Static color",
+            client.set_static_color(
+                rgba.red * 255, rgba.green * 255, rgba.blue * 255
+            ),
+        )
+        refresh()
+
+    color_apply = Gtk.Button(label="Apply")
+    color_apply.connect("clicked", apply_color)
+    color_row.append(color_apply)
+    content.append(color_row)
+
+    window.present()
+    refresh()
+
+    def auto_refresh() -> bool:
+        refresh()
+        return True
+
+    GLib.timeout_add_seconds(AUTO_REFRESH_SECONDS, auto_refresh)
+    return window
+
+
+def main(argv: list[str]) -> int:
+    if not HAVE_GUI:
+        print(
+            "error: GTK 4 / libadwaita Python bindings (PyGObject) not found.\n"
+            "Install with (Debian/Ubuntu): "
+            "sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1",
+            file=sys.stderr,
+        )
+        return 2
+
+    app = Adw.Application(application_id=APP_ID)
+    client = CoolingPadClient()
+
+    def on_activate(application: Adw.Application) -> None:
+        window = build_window(client)
+        if isinstance(window, Gtk.Window):
+            window.set_application(application)
+
+    app.connect("activate", on_activate)
+    return app.run(argv)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

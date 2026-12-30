@@ -29,6 +29,7 @@ linux-apps/
 | Sticky Notes | Pin notes to your desktop — standalone GTK app (`apps/sticky-notes/app/`), plus an optional GNOME Shell extension (`apps/sticky-notes/`) that restores note window positions across restarts on Wayland | [`apps/sticky-notes`](apps/sticky-notes/) |
 | Nautilus Open in VS Code | “Open in VS Code” right-click menu entries in GNOME Files — Nautilus Python extension-only entry (no standalone app) | [`apps/nautilus-open-vscode`](apps/nautilus-open-vscode/) |
 | Mouse Control | Configure a Logitech mouse (MX Master 3S) from scratch — stdlib Python daemon (direct HID++/hidraw + evdev/uinput) plus a GTK4 settings UI with a drawn mouse map; boot-safe virtual devices, live config reload | [`apps/mouse-control`](apps/mouse-control/) |
+| Razer Cooling Pad | Headless daemon + GTK4 control GUI for the Razer Laptop Cooling Pad (`1532:0f43`): 20% fan (30% thermal boost), red/green state lighting, off/overheating alerts | [`apps/razer-cooling-pad`](apps/razer-cooling-pad/) |
 
 ## Adding a new app
 

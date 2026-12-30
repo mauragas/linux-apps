@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Name=Razer Cooling Pad
+GenericName=Cooling pad settings
+Comment=Status and controls for the Razer Laptop Cooling Pad
+Exec=razer-cooling-pad
+Icon=io.github.mauragas.razer-cooling-pad
+Terminal=false
+Categories=Settings;HardwareSettings;
+# On X11 Gtk derives WM_CLASS from the script name, not the GApplication id;
+# this must match razer_cooling_pad_gui.py's basename or the shell treats
+# the running window as a separate, unpinned app.
+StartupWMClass=razer_cooling_pad_gui.py

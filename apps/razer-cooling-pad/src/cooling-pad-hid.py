@@ -47,6 +47,8 @@ DEVICE_MODE_DRIVER = 0x03
 RESPONSE_STATUS_SUCCESS = 0x02
 EXTENDED_MATRIX_VARIABLE_STORAGE = 0x01
 EXTENDED_MATRIX_LED_ID = 0x05
+EXTENDED_MATRIX_EFFECT_STATIC = 0x01
+EXTENDED_MATRIX_EFFECT_BREATHING = 0x02
 MAX_BRIGHTNESS = 0xFF
 SHUTDOWN_BRIGHTNESS_PERCENT = 0
 SHUTDOWN_FAN_PERCENT = 0
@@ -180,6 +182,9 @@ INITIAL_NOTIFICATION_EXPIRE_MS = 0
 OVERHEAT_NOTIFICATION_EXPIRE_MS = 120_000
 PAD_OFF_RGB = (255, 0, 0)
 PAD_ON_RGB = (0, 255, 0)
+# Watcher LED effects: breathing red while the fan is off, static otherwise.
+WATCH_EFFECT_STATIC = "static"
+WATCH_EFFECT_BREATHING = "breathing"
 
 
 class RazerProtocolError(RuntimeError):
@@ -896,9 +901,12 @@ class PadWatchState:
     notification_id: int | None = None
     last_check_at: float | None = None
     no_sensors_logged: bool = False
-    # Last LED color successfully applied by the watcher; intentionally not
-    # cleared by reset(), which only ends the notification episode.
+    # Last LED color/effect successfully applied by the watcher;
+    # intentionally not cleared by reset(), which only ends the
+    # notification episode. Defaults to static: previously every watcher
+    # write was static, and a None color still forces the first write.
     applied_color: tuple[int, int, int] | None = None
+    applied_effect: str = WATCH_EFFECT_STATIC
     last_device_identity: str | None = None
     # Thermal fan boost; intentionally not cleared by reset() either.
     fan_percent: int = DEFAULT_FAN_PERCENT
@@ -919,6 +927,10 @@ class PadWatchState:
         self.boosted = False
         self.high_since = None
         self.low_since = None
+
+    def invalidate_applied_color(self) -> None:
+        self.applied_color = None
+        self.applied_effect = WATCH_EFFECT_STATIC
 
 
 def _watch_log(message: str) -> None:
@@ -1297,8 +1309,12 @@ def evaluate_pad_watch(
     return state
 
 
-def _write_watch_color(red: int, green: int, blue: int) -> None:
-    result = write_static_color(red, green, blue)
+def _write_watch_color(red: int, green: int, blue: int, breathing: bool = False) -> None:
+    result = (
+        write_breathing_color(red, green, blue)
+        if breathing
+        else write_static_color(red, green, blue)
+    )
     if result.get("ok") is not True:
         raise RazerProtocolError(str(result.get("error") or "LED update failed."))
 
@@ -1308,33 +1324,40 @@ def apply_watch_color(
     info: dict[str, object],
     *,
     off: bool,
-    color_writer: Callable[[int, int, int], object] = _write_watch_color,
+    color_writer: Callable[..., object] = _write_watch_color,
     manual_color: tuple[int, int, int] | None = None,
 ) -> None:
     if info.get("present") is not True:
-        state.applied_color = None
+        state.invalidate_applied_color()
         return
 
     # A replug/reconnect makes the keepalive rewrite the state-file color;
     # force a rewrite of the watcher color for the new device identity.
     identity = get_keepalive_device_identity(info)
     if identity is not None and state.last_device_identity not in (None, identity):
-        state.applied_color = None
+        state.invalidate_applied_color()
     if identity is not None:
         state.last_device_identity = identity
 
     # A manual set-static-color override sticks until cleared on
-    # daemon/profile start; otherwise mirror the fan state color.
+    # daemon/profile start and is always driven static; otherwise mirror
+    # the fan state: breathing red while off, static green while running.
     desired = manual_color if manual_color is not None else (PAD_OFF_RGB if off else PAD_ON_RGB)
-    if state.applied_color == desired:
+    desired_effect = (
+        WATCH_EFFECT_BREATHING
+        if manual_color is None and off
+        else WATCH_EFFECT_STATIC
+    )
+    if state.applied_color == desired and state.applied_effect == desired_effect:
         return
 
     try:
-        color_writer(*desired)
+        color_writer(*desired, breathing=desired_effect == WATCH_EFFECT_BREATHING)
     except (OSError, RazerProtocolError, ValueError) as exc:
         _watch_log(f"LED color update failed: {exc}")
         return
     state.applied_color = desired
+    state.applied_effect = desired_effect
 
 
 def run_pad_watch_tick(
@@ -1345,7 +1368,7 @@ def run_pad_watch_tick(
     fan_status_reader: Callable[[dict[str, object]], dict[str, object]] = read_actual_fan_status,
     readings_reader: Callable[[], list[ThermalReading]] = read_temperatures,
     notifier: Notifier = send_notification,
-    color_writer: Callable[[int, int, int], object] = _write_watch_color,
+    color_writer: Callable[..., object] = _write_watch_color,
     percent_writer: Callable[[int], object] = _write_keepalive_percent,
     state_reader: Callable[[], dict[str, object] | None] = read_keepalive_state,
     off_notification_settings_reader: Callable[[], dict[str, int]] = resolve_off_notification_settings,
@@ -1731,7 +1754,7 @@ def run_fan_keepalive() -> int:
                 # The keepalive just overwrote the LED color; make the
                 # watcher re-assert the on/off color on this tick instead
                 # of trusting its applied-color cache.
-                watch_state.applied_color = None
+                watch_state.invalidate_applied_color()
 
             # The watcher must never kill the daemon: a transient hidraw
             # rebind (each fan-curve write recreates the node) can fail a
@@ -2199,28 +2222,48 @@ def build_lights_off_packet() -> bytearray:
     )
 
 
-def build_static_color_packet(red: int, green: int, blue: int) -> bytearray:
-    normalized_red = clamp_byte(red)
-    normalized_green = clamp_byte(green)
-    normalized_blue = clamp_byte(blue)
+def _build_color_effect_packet(
+    effect_id: int, colour_count_arg: int, red: int, green: int, blue: int
+) -> bytearray:
+    """Extended-matrix single-color effect packet (class 0x0F, cmd 0x02).
+
+    Argument layout: varstore, led id, effect id, colour-count arg, 0x00,
+    colour count (1), RGB. Static uses effect 0x01 with the count arg 0x00;
+    breathing uses effect 0x02 with the count arg 0x01 (OpenRazer
+    ``razer_chroma_extended_matrix_effect_breathing_single``).
+    """
     return build_report(
         0x0F,
         0x02,
         [
             EXTENDED_MATRIX_VARIABLE_STORAGE,
             EXTENDED_MATRIX_LED_ID,
-            0x01,
+            effect_id,
+            colour_count_arg,
             0x00,
-            0x00,
             0x01,
-            normalized_red,
-            normalized_green,
-            normalized_blue,
+            clamp_byte(red),
+            clamp_byte(green),
+            clamp_byte(blue),
         ],
     )
 
 
-def write_static_color(red: int, green: int, blue: int) -> dict[str, object]:
+def build_static_color_packet(red: int, green: int, blue: int) -> bytearray:
+    return _build_color_effect_packet(
+        EXTENDED_MATRIX_EFFECT_STATIC, 0x00, red, green, blue
+    )
+
+
+def build_breathing_color_packet(red: int, green: int, blue: int) -> bytearray:
+    return _build_color_effect_packet(
+        EXTENDED_MATRIX_EFFECT_BREATHING, 0x01, red, green, blue
+    )
+
+
+def _write_color_effect(
+    red: int, green: int, blue: int, packet: bytearray
+) -> dict[str, object]:
     info = find_cooling_pad_device()
     if not info.get("present"):
         return {
@@ -2245,11 +2288,7 @@ def write_static_color(red: int, green: int, blue: int) -> dict[str, object]:
         normalized_blue = clamp_byte(blue)
         ensure_driver_mode(fd)
         send_razer_report(fd, build_set_brightness_packet(MAX_BRIGHTNESS))
-        send_razer_report(fd, build_static_color_packet(
-            normalized_red,
-            normalized_green,
-            normalized_blue,
-        ))
+        send_razer_report(fd, packet)
         return {
             **info,
             "ok": True,
@@ -2269,6 +2308,21 @@ def write_static_color(red: int, green: int, blue: int) -> dict[str, object]:
         }
     finally:
         os.close(fd)
+
+
+def write_static_color(red: int, green: int, blue: int) -> dict[str, object]:
+    return _write_color_effect(
+        red, green, blue, build_static_color_packet(red, green, blue)
+    )
+
+
+def write_breathing_color(red: int, green: int, blue: int) -> dict[str, object]:
+    result = _write_color_effect(
+        red, green, blue, build_breathing_color_packet(red, green, blue)
+    )
+    if result.get("ok") is True:
+        result["effect"] = WATCH_EFFECT_BREATHING
+    return result
 
 
 def write_brightness(percent: float) -> dict[str, object]:

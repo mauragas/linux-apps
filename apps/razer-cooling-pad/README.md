@@ -37,7 +37,7 @@ backends:
   "Off / overheating alerts"): the daemon applies the manual fan %
   instead of the default 20% (sustained heat still raises it to at
   least the 30% boost) and drives the manual color instead of the
-  red-off/green-on state colors, until the service restarts, a profile
+  breathing-red/static-green state colors, until the service restarts, a profile
   is applied, or shutdown stops the daemon.
 - **Pad-off notification controls**: Delay (s), Times and Every (s) spin
   buttons for the "pad is off" alert after login (see "Off / overheating
@@ -92,7 +92,7 @@ systemctl --user restart razer-cooling-pad.service
 | `RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS` | `60` | Interval between those sends |
 
 Precedence is built-in defaults < config file (GUI) < environment variables. Invalid values are ignored (falling back to the next layer); the count is clamped to at least 1 and the delays to at least 0 (the GUI additionally caps delay/interval at 3600s and count at 20). The active resolved values are reported by `thermal-status` under `offNotification` and seed the GUI controls on refresh.
-- The LED color mirrors the cooling state whenever the pad is present: **red while the fan is off, bright green `(0, 255, 0)` while it is running**, updated within one poll of a transition (only on change; write failures are logged and retried next poll). This overrides the static color from `apply` while the daemon runs. A manual `set-static-color` instead records a `manualColor` override in the keepalive state file that sticks (the watcher and reconnect rewrites drive it instead of red/green) until the daemon/profile restarts (service restart, login, or an `apply`) or shutdown clears the state; use **Apply default profile** to return to red/green state colors. The device identity used for reconnect color rewrites is the stable USB device path (from the hidraw candidates), not the hidraw name, which flaps on every fan-write rebind — keying on the hidraw name previously made the keepalive rewrite red and the watcher green on every rename (red/green switching); absent-device identity resets are likewise debounced over several polls.
+- The LED color mirrors the cooling state whenever the pad is present: **breathing red while the fan is off, static bright green `(0, 255, 0)` while it is running**, updated within one poll of a transition (only on change of color or effect; write failures are logged and retried next poll). The breathing effect uses the extended-matrix breathing packet (effect `0x02`, single color) from OpenRazer, so the firmware pulses the red itself — no repeated host writes. This overrides the static color from `apply` while the daemon runs. A manual `set-static-color` instead records a `manualColor` override in the keepalive state file that sticks (the watcher and reconnect rewrites drive it **static** instead of breathing-red/green) until the daemon/profile restarts (service restart, login, or an `apply`) or shutdown clears the state; use **Apply default profile** to return to the breathing-red/green state colors. The device identity used for reconnect color rewrites is the stable USB device path (from the hidraw candidates), not the hidraw name, which flaps on every fan-write rebind — keying on the hidraw name previously made the keepalive rewrite red and the watcher green on every rename (red/green switching); absent-device identity resets are likewise debounced over several polls.
 
 | Component | Threshold |
 | --- | --- |
@@ -289,7 +289,7 @@ are only printed for manual `sudo` removal by the uninstaller.
 
 ## Default profile
 
-The default profile is fan `20%` (boosted to `30%` under sustained heat, see "Thermal fan boost") with red (`255 0 0`) lighting while the fan is off; the daemon switches the lighting to bright green `(0, 255, 0)` while the fan is running (constants `PAD_OFF_RGB` / `PAD_ON_RGB` in `cooling-pad-hid.py`). The default percent is defined in three places that must be kept in sync:
+The default profile is fan `20%` (boosted to `30%` under sustained heat, see "Thermal fan boost") with breathing red (`255 0 0`) lighting while the fan is off; the daemon switches the lighting to static bright green `(0, 255, 0)` while the fan is running (constants `PAD_OFF_RGB` / `PAD_ON_RGB` in `cooling-pad-hid.py`). The default percent is defined in three places that must be kept in sync:
 
 - `DEFAULT_FAN_PERCENT` / `DEFAULT_RED_RGB` in `razer_cooling_pad.py` (used by manual `apply`)
 - `DEFAULT_FAN_PERCENT` in `cooling-pad-hid.py` (daemon start/boost state)

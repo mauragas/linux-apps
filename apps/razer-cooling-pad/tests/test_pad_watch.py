@@ -584,8 +584,8 @@ class RunPadWatchTickTests(unittest.TestCase):
         notifier = FakeNotifier()
         color_calls: list[tuple[int, int, int]] = []
 
-        def color_writer(red, green, blue):
-            color_calls.append((red, green, blue))
+        def color_writer(red, green, blue, breathing=False):
+            color_calls.append((red, green, blue, breathing))
 
         absent = {"present": False}
         cooling_pad_hid.run_pad_watch_tick(
@@ -610,8 +610,10 @@ class RunPadWatchTickTests(unittest.TestCase):
         )
         self.assertEqual(fan_calls, [present])
         self.assertEqual(state.off_since, 0.0)
-        # Fan readback known at 0 RPM while present counts as off: red applied.
-        self.assertEqual(color_calls, [cooling_pad_hid.PAD_OFF_RGB])
+        # Fan readback known at 0 RPM while present counts as off:
+        # breathing red applied.
+        self.assertEqual(color_calls, [(*cooling_pad_hid.PAD_OFF_RGB, True)])
+        self.assertEqual(state.applied_effect, cooling_pad_hid.WATCH_EFFECT_BREATHING)
 
     def test_color_follows_pad_state_and_only_changes_on_transition(self) -> None:
         state = cooling_pad_hid.PadWatchState()
@@ -621,8 +623,8 @@ class RunPadWatchTickTests(unittest.TestCase):
         def fan_reader(info):
             return {"fanStatusKnown": True, "rpm": rpm[0]}
 
-        def color_writer(red, green, blue):
-            color_calls.append((red, green, blue))
+        def color_writer(red, green, blue, breathing=False):
+            color_calls.append((red, green, blue, breathing))
 
         def tick(now):
             cooling_pad_hid.run_pad_watch_tick(
@@ -633,23 +635,50 @@ class RunPadWatchTickTests(unittest.TestCase):
 
         tick(0.0)
         tick(5.0)
-        self.assertEqual(color_calls, [cooling_pad_hid.PAD_ON_RGB])
+        self.assertEqual(color_calls, [(*cooling_pad_hid.PAD_ON_RGB, False)])
         self.assertEqual(state.applied_color, cooling_pad_hid.PAD_ON_RGB)
+        self.assertEqual(state.applied_effect, cooling_pad_hid.WATCH_EFFECT_STATIC)
 
         rpm[0] = 0
         tick(10.0)
         tick(15.0)
+        # Off state: breathing effect (not static) with the red color.
         self.assertEqual(
             color_calls,
-            [cooling_pad_hid.PAD_ON_RGB, cooling_pad_hid.PAD_OFF_RGB],
+            [
+                (*cooling_pad_hid.PAD_ON_RGB, False),
+                (*cooling_pad_hid.PAD_OFF_RGB, True),
+            ],
         )
         self.assertEqual(state.applied_color, cooling_pad_hid.PAD_OFF_RGB)
+        self.assertEqual(state.applied_effect, cooling_pad_hid.WATCH_EFFECT_BREATHING)
+
+    def test_same_red_color_rewritten_when_effect_changes_to_breathing(self) -> None:
+        # Static red already applied (e.g. a manual red override) must be
+        # rewritten as breathing red when the pad goes off, even though
+        # the color itself is unchanged.
+        state = cooling_pad_hid.PadWatchState()
+        state.applied_color = cooling_pad_hid.PAD_OFF_RGB
+        state.applied_effect = cooling_pad_hid.WATCH_EFFECT_STATIC
+        color_calls: list[tuple[int, int, int, bool]] = []
+
+        def writer(red, green, blue, breathing=False):
+            color_calls.append((red, green, blue, breathing))
+
+        info = {"present": True}
+        cooling_pad_hid.apply_watch_color(state, info, off=True, color_writer=writer)
+        self.assertEqual(color_calls, [(*cooling_pad_hid.PAD_OFF_RGB, True)])
+        self.assertEqual(state.applied_effect, cooling_pad_hid.WATCH_EFFECT_BREATHING)
+
+        # Breathing red already applied: no rewrite on the next tick.
+        cooling_pad_hid.apply_watch_color(state, info, off=True, color_writer=writer)
+        self.assertEqual(len(color_calls), 1)
 
     def test_color_failure_is_not_applied_and_retries_next_tick(self) -> None:
         state = cooling_pad_hid.PadWatchState()
         color_calls: list[tuple[int, int, int]] = []
 
-        def failing_writer(red, green, blue):
+        def failing_writer(red, green, blue, breathing=False):
             color_calls.append((red, green, blue))
             raise cooling_pad_hid.RazerProtocolError("led write failed")
 
@@ -664,7 +693,7 @@ class RunPadWatchTickTests(unittest.TestCase):
             )
         self.assertIsNone(state.applied_color)
 
-        def succeeding_writer(red, green, blue):
+        def succeeding_writer(red, green, blue, breathing=False):
             color_calls.append((red, green, blue))
 
         cooling_pad_hid.run_pad_watch_tick(
@@ -684,7 +713,7 @@ class RunPadWatchTickTests(unittest.TestCase):
             state, {"present": False}, now=0.0,
             fan_status_reader=lambda info: {},
             readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-            color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+            color_writer=lambda r, g, b, breathing=False: color_calls.append((r, g, b, breathing)),
             state_reader=_fake_state_reader(20),
         )
 
@@ -706,7 +735,7 @@ class RunPadWatchTickTests(unittest.TestCase):
             {"present": True, "usbDevicePath": "/dev/bus/usb/005/014"},
             now=0.0, fan_status_reader=fan_reader,
             readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-            color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+            color_writer=lambda r, g, b, breathing=False: color_calls.append((r, g, b, breathing)),
             state_reader=_fake_state_reader(20),
         )
         self.assertEqual(color_calls, [])
@@ -718,10 +747,10 @@ class RunPadWatchTickTests(unittest.TestCase):
             {"present": True, "usbDevicePath": "/dev/bus/usb/005/015"},
             now=5.0, fan_status_reader=fan_reader,
             readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-            color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+            color_writer=lambda r, g, b, breathing=False: color_calls.append((r, g, b, breathing)),
             state_reader=_fake_state_reader(20),
         )
-        self.assertEqual(color_calls, [cooling_pad_hid.PAD_ON_RGB])
+        self.assertEqual(color_calls, [(*cooling_pad_hid.PAD_ON_RGB, False)])
         self.assertEqual(state.last_device_identity, "/dev/bus/usb/005/015")
 
     def test_tick_normalizes_manual_percent_from_state_file(self) -> None:
@@ -732,7 +761,7 @@ class RunPadWatchTickTests(unittest.TestCase):
             state, {"present": True}, now=0.0,
             fan_status_reader=lambda info: {"fanStatusKnown": True, "rpm": 1000},
             readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-            color_writer=lambda r, g, b: None,
+            color_writer=lambda r, g, b, breathing=False: None,
             percent_writer=percent_calls.append,
             state_reader=_fake_state_reader(50),
         )
@@ -749,7 +778,7 @@ class RunPadWatchTickTests(unittest.TestCase):
                 state, {"present": True}, now=0.0,
                 fan_status_reader=lambda info: {"fanStatusKnown": True, "rpm": 1000},
                 readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-                color_writer=lambda r, g, b: None,
+                color_writer=lambda r, g, b, breathing=False: None,
                 percent_writer=percent_calls.append,
                 state_reader=lambda m=manual: {"percent": m, "manualPercent": m},
             )
@@ -768,7 +797,7 @@ class RunPadWatchTickTests(unittest.TestCase):
                 state, {"present": True}, now=0.0,
                 fan_status_reader=lambda info, r=rpm: {"fanStatusKnown": True, "rpm": r},
                 readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-                color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+                color_writer=lambda r, g, b, breathing=False: color_calls.append((r, g, b, breathing)),
                 percent_writer=lambda percent: None,
                 state_reader=lambda: {
                     "percent": 20,
@@ -776,8 +805,10 @@ class RunPadWatchTickTests(unittest.TestCase):
                 },
             )
 
-            self.assertEqual(color_calls, [(0, 0, 255)])
+            # Manual color is always static, even when the fan reads off.
+            self.assertEqual(color_calls, [(0, 0, 255, False)])
             self.assertEqual(state.applied_color, (0, 0, 255))
+            self.assertEqual(state.applied_effect, cooling_pad_hid.WATCH_EFFECT_STATIC)
 
     def test_tick_manual_zero_holds_without_off_notifications(self) -> None:
         state = cooling_pad_hid.PadWatchState()
@@ -790,7 +821,7 @@ class RunPadWatchTickTests(unittest.TestCase):
                 state, {"present": True}, now=now,
                 fan_status_reader=lambda info: {"fanStatusKnown": True, "rpm": 0},
                 readings_reader=lambda: LOW_READINGS, notifier=notifier,
-                color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+                color_writer=lambda r, g, b, breathing=False: color_calls.append((r, g, b, breathing)),
                 percent_writer=percent_calls.append,
                 state_reader=lambda: {"percent": 0, "manualPercent": 0},
             )
@@ -801,7 +832,8 @@ class RunPadWatchTickTests(unittest.TestCase):
         self.assertEqual(percent_calls, [])
         self.assertEqual(state.fan_percent, 0)
         self.assertEqual(notifier.calls, [])
-        self.assertEqual(color_calls, [cooling_pad_hid.PAD_OFF_RGB])
+        # Fan stopped on purpose still shows the breathing-red off state.
+        self.assertEqual(color_calls, [(*cooling_pad_hid.PAD_OFF_RGB, True)])
 
     def test_tick_reads_off_notification_settings_from_config_file(self) -> None:
         # The GUI writes this file; the tick re-reads it live, so custom
@@ -823,7 +855,7 @@ class RunPadWatchTickTests(unittest.TestCase):
                     state, {"present": False}, now=now,
                     fan_status_reader=lambda info: {},
                     readings_reader=lambda: LOW_READINGS, notifier=notifier,
-                    color_writer=lambda r, g, b: None,
+                    color_writer=lambda r, g, b, breathing=False: None,
                     state_reader=_fake_state_reader(20),
                 )
 
@@ -924,7 +956,7 @@ class FanBoostTests(unittest.TestCase):
             cooling_pad_hid.run_pad_watch_tick(
                 state, {"present": True}, now=now, fan_status_reader=fan_reader,
                 readings_reader=lambda: readings[0], notifier=FakeNotifier(),
-                color_writer=lambda r, g, b: None,
+                color_writer=lambda r, g, b, breathing=False: None,
                 percent_writer=percent_writer,
                 state_reader=lambda: {"percent": file_percent[0]},
             )
@@ -955,7 +987,7 @@ class FanBoostTests(unittest.TestCase):
             state, {"present": False}, now=10.0,
             fan_status_reader=lambda info: {},
             readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-            color_writer=lambda r, g, b: None,
+            color_writer=lambda r, g, b, breathing=False: None,
             percent_writer=percent_calls.append,
             state_reader=_fake_state_reader(30),
         )
@@ -981,7 +1013,7 @@ class FanBoostTests(unittest.TestCase):
                 state, {"present": True}, now=now,
                 fan_status_reader=lambda info: {"fanStatusKnown": True, "rpm": 1000},
                 readings_reader=lambda: HOT_BOOST_READINGS, notifier=FakeNotifier(),
-                color_writer=lambda r, g, b: None,
+                color_writer=lambda r, g, b, breathing=False: None,
                 percent_writer=percent_writer,
                 state_reader=lambda: {"percent": file_percent[0], "manualPercent": 10},
             )
@@ -1010,7 +1042,7 @@ class FanBoostTests(unittest.TestCase):
             cooling_pad_hid.run_pad_watch_tick(
                 state, {"present": True}, now=now, fan_status_reader=fan_reader,
                 readings_reader=lambda: HOT_BOOST_READINGS, notifier=FakeNotifier(),
-                color_writer=lambda r, g, b: None, percent_writer=flaky_writer,
+                color_writer=lambda r, g, b, breathing=False: None, percent_writer=flaky_writer,
                 state_reader=_fake_state_reader(20),
             )
 
@@ -1180,6 +1212,52 @@ class ActualFanStatusTests(unittest.TestCase):
 
         self.assertFalse(result["ok"])
         self.assertIn("hidraw7", str(result["error"]))
+
+    def test_breathing_color_packet_layout(self) -> None:
+        # Extended-matrix breathing (single color): class 0x0F cmd 0x02,
+        # args [varstore, led, effect 0x02, colours 0x01, 0x00, 0x01, RGB] --
+        # the static packet with effect/count-arg changed (OpenRazer
+        # razer_chroma_extended_matrix_effect_breathing_single).
+        packet = cooling_pad_hid.build_breathing_color_packet(255, 0, 0)
+        self.assertEqual(packet[6], 9)
+        self.assertEqual((packet[7], packet[8]), (0x0F, 0x02))
+        self.assertEqual(
+            list(packet[9:18]),
+            [0x01, 0x05, 0x02, 0x01, 0x00, 0x01, 255, 0, 0],
+        )
+        self.assertEqual(packet[89], cooling_pad_hid.calculate_crc(packet))
+
+        static = cooling_pad_hid.build_static_color_packet(255, 0, 0)
+        self.assertEqual(
+            list(static[9:18]),
+            [0x01, 0x05, 0x01, 0x00, 0x00, 0x01, 255, 0, 0],
+        )
+
+    def test_write_breathing_color_missing_hidraw_node_is_error_result(self) -> None:
+        with mock.patch.object(
+            cooling_pad_hid, "find_cooling_pad_device", return_value=self._info()
+        ), mock.patch.object(
+            cooling_pad_hid,
+            "open_device",
+            side_effect=FileNotFoundError(2, "No such file or directory", "/dev/hidraw7"),
+        ):
+            result = cooling_pad_hid.write_breathing_color(255, 0, 0)
+
+        self.assertFalse(result["ok"])
+        self.assertIn("hidraw7", str(result["error"]))
+
+    def test_write_watch_color_dispatches_on_breathing_flag(self) -> None:
+        with mock.patch.object(
+            cooling_pad_hid, "write_breathing_color", return_value={"ok": True}
+        ) as breathing_write, mock.patch.object(
+            cooling_pad_hid, "write_static_color", return_value={"ok": True}
+        ) as static_write:
+            cooling_pad_hid._write_watch_color(255, 0, 0, breathing=True)
+            breathing_write.assert_called_once_with(255, 0, 0)
+            static_write.assert_not_called()
+
+            cooling_pad_hid._write_watch_color(0, 255, 0)
+            static_write.assert_called_once_with(0, 255, 0)
 
     def test_watch_tick_defaults_to_actual_fan_reader(self) -> None:
         default = inspect.signature(cooling_pad_hid.run_pad_watch_tick).parameters[

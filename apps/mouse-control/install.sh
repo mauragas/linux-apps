@@ -63,7 +63,8 @@ if [[ "$ACTION" == uninstall ]]; then
     rmdir "$DOC" 2>/dev/null || true
     systemctl --user daemon-reload 2>/dev/null || true
     echo "mouse-control removed."
-    echo "Kept: ~/.config/mouse-control/config.json"
+    echo "Kept: ~/.config/mouse-control/config.json (incl. any config_path"
+    echo "pointer to a custom config file, which is also kept)"
     echo "To also remove the udev rule (needs sudo):"
     echo "  sudo rm /etc/udev/rules.d/99-mouse-control.rules"
     echo "  sudo udevadm control --reload-rules"

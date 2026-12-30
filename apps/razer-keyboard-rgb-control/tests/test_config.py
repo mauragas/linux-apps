@@ -54,7 +54,7 @@ class TestConfigRoundTrip(unittest.TestCase):
 
 
 class TestCustomConfigFilePointer(unittest.TestCase):
-    """The `config_path` pointer helpers, mirroring mouse-control."""
+    """The `config_path` pointer helpers."""
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -181,7 +181,7 @@ class TestCustomConfigFilePointer(unittest.TestCase):
         self.assertEqual(set(on_disk), {"selection", "customModeLayouts"})
 
     def test_ensure_config_preserves_pointer_stub(self):
-        # Regression (from mouse-control): the no-arg ensure must not
+        # Regression: the no-arg ensure must not
         # overwrite a pointer stub with shipped defaults, and must seed a
         # missing custom target.
         Path(self.default).write_text(

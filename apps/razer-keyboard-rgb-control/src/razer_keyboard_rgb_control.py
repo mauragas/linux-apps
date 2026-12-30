@@ -7,7 +7,7 @@ daemon applies it live, reporting back through the status snapshot in
 ~/.local/state/razer-keyboard-rgb-control/status.json. By default the
 config is that file; the Data section at the bottom can point it at a
 custom file instead (the default file then only holds the `config_path`
-pointer — see config.py), like mouse-control.
+pointer — see config.py).
 """
 
 from __future__ import annotations
@@ -307,8 +307,8 @@ def build_window(application=None):
     """Build the GTK window. Caller must have HAVE_GUI checked."""
     # Custom config file (Data section below): while a `config_path`
     # pointer is set the pointed-at file holds all settings. A corrupt
-    # custom file is blocked mode (like mouse-control/sticky-notes):
-    # never overwrite it; work from built-in storage until the user
+    # custom file is blocked mode: never overwrite it; work from
+    # built-in storage until the user
     # fixes/replaces the file or clears the setting.
     custom_path = config_mod.read_pointer()
     data_blocked = False
@@ -704,8 +704,8 @@ def build_window(application=None):
     content.append(brightness_presets_row)
 
     # -- Data (custom config file) --------------------------------------------
-    # Mirrors mouse-control's Data group: all settings in one JSON file at
-    # a user-chosen path (handy for backups; re-Set the same path after a
+    # Data group: all settings in one JSON file at a user-chosen path
+    # (handy for backups; re-Set the same path after a
     # reinstall to restore). The path itself is the `config_path` pointer
     # in the default file (config.py); switching is live for both this UI
     # and the daemon, no restart.

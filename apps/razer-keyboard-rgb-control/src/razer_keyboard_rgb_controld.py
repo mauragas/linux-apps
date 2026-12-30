@@ -3,8 +3,8 @@
 
 Owns all OpenRazer D-Bus traffic. The GUI only rewrites config.json; this
 daemon watches it and applies changes live (following the default file's
-`config_path` pointer to a custom config file when one is set, the same
-way mouse-controld does), reapplies the saved lighting
+`config_path` pointer to a custom config file when one is set),
+reapplies the saved lighting
 whenever the keyboard (re)appears, recovers a keyboard that is present on
 USB but missing from the session bus by restarting openrazer-daemon, turns
 the lights off while the session is locked or the system suspends/shuts

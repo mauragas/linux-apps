@@ -6,11 +6,11 @@ The config lives at ~/.config/razer-keyboard-rgb-control/config.json:
     {"selection": {...}, "customModeLayouts": {...}}
 
 The GUI writes it (atomically); the daemon watches it and applies changes
-live -- neither side needs privileges beyond the user's own files, the
-same split as mouse-control. On first creation the config is seeded with
-shipped defaults; an existing config is never overwritten.
+live -- neither side needs privileges beyond the user's own files. On
+first creation the config is seeded with shipped defaults; an existing
+config is never overwritten.
 
-Custom config file (Preferences-style Data setting, like mouse-control):
+Custom config file (Preferences-style Data setting):
 the default file may carry a `config_path` pointer key naming another JSON
 file that then holds *all* settings (handy for backups; after a reinstall,
 set the same path again to restore). While a pointer is set the custom
@@ -48,8 +48,8 @@ CONFIG_DIR = os.path.join(
 )
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
 
-# File name used when the configured path is a folder (mouse-control uses
-# "mouse-control.json" the same way). Keep in sync with the UI copy.
+# File name used when the configured path is a folder. Keep in sync with
+# the UI copy.
 FOLDER_CONFIG_FILENAME = "razer-keyboard-rgb-control.json"
 
 # Key in the *default* file that points at the custom config file. Never
@@ -190,10 +190,9 @@ def _read_raw_json(path):
 def read_pointer(default_path=None):
     """Custom config path recorded in the default file ("" = built-in).
 
-    Mirrors mouse-control's bootstrap `config_path` pointer: the pointer
-    lives outside the data file itself, so it can be re-set after a
-    reinstall to restore an existing backup file. A pointer resolving to
-    the default file itself counts as built-in."""
+    The pointer lives outside the data file itself, so it can be re-set
+    after a reinstall to restore an existing backup file. A pointer
+    resolving to the default file itself counts as built-in."""
     if default_path is None:
         default_path = CONFIG_PATH
     raw = _read_raw_json(default_path)

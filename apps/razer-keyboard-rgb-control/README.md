@@ -36,8 +36,7 @@ Two pieces, one install:
   color; picking an effect or a mode clears the other.
 - **Data file** (bottom of the window): store all settings in a single
   JSON file at a path you choose — handy for backups; after a reinstall,
-  set the same path again to restore everything (same feature as
-  mouse-control). Selecting a folder uses
+  set the same path again to restore everything. Selecting a folder uses
   `razer-keyboard-rgb-control.json` inside it.
 
 Other OpenRazer devices are shown in the status header but not

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# razer-keyboard-rgb-control installer (user-local, like mouse-control).
+# razer-keyboard-rgb-control installer (user-local).
 #
 #   ./install.sh                 install daemon + GUI + user service
 #   ./install.sh --prefix=DIR    alternate prefix (default ~/.local)

@@ -19,5 +19,9 @@
     <file preprocess="xml-stripblanks" alias="format-text-italic-symbolic.svg">icons/format-text-italic-symbolic.svg</file>
     <file preprocess="xml-stripblanks" alias="format-text-strikethrough-symbolic.svg">icons/format-text-strikethrough-symbolic.svg</file>
     <file preprocess="xml-stripblanks" alias="format-text-underline-symbolic.svg">icons/format-text-underline-symbolic.svg</file>
+    <file preprocess="xml-stripblanks" alias="format-text-checkbox-list-symbolic.svg">icons/format-text-checkbox-list-symbolic.svg</file>
+    <file preprocess="xml-stripblanks" alias="format-text-checkbox-unchecked-symbolic.svg">icons/format-text-checkbox-unchecked-symbolic.svg</file>
+    <file preprocess="xml-stripblanks" alias="format-text-checkbox-checked-symbolic.svg">icons/format-text-checkbox-checked-symbolic.svg</file>
+    <file preprocess="xml-stripblanks" alias="format-text-ordered-list-symbolic.svg">icons/format-text-ordered-list-symbolic.svg</file>
   </gresource>
 </gresources>

@@ -1,5 +1,6 @@
 import GObject from "gi://GObject";
 import Gtk from "gi://Gtk?version=4.0";
+import Gdk from "gi://Gdk?version=4.0";
 import Adw from "gi://Adw";
 import Gio from "gi://Gio";
 import GLib from "gi://GLib";
@@ -10,7 +11,7 @@ import { find } from "linkifyjs";
 import { Application } from "./application.js";
 import { StyleSelector } from "./styleselector.js";
 import { confirm_delete, Note, settings, setStyleClass, Style } from "./util.js";
-import { WriteableStickyNote } from "./view.js";
+import { CHECKBOX_INDENT_PX, WriteableStickyNote } from "./view.js";
 
 interface WindowSignals extends Adw.ApplicationWindow.SignalSignatures {
   "deleted": (uuid: string) => void;
@@ -21,6 +22,8 @@ export class Window extends Adw.ApplicationWindow {
   declare emit: GObject.SignalMethods<this, WindowSignals>["emit"];
   declare _container: Gtk.Box;
   declare _text: Gtk.TextView;
+  declare _overlay: Gtk.Overlay;
+  declare _scrolled: Gtk.ScrolledWindow;
   declare _menu_button: Gtk.MenuButton;
 
   declare _bold_button: Gtk.ToggleButton;
@@ -31,6 +34,25 @@ export class Window extends Adw.ApplicationWindow {
   declare _action_revealer: Gtk.Revealer;
 
   view: WriteableStickyNote;
+
+  // Toggle-icon widgets overlaid on the text, one per checkbox item
+  // (see refresh_checkbox_widgets), with their anchor offsets kept in
+  // parallel for (re)positioning. Overlay widgets — not text child
+  // anchors — because anchors count as a character offset unit in the
+  // buffer, which would corrupt the offset-based tag persistence.
+  checkbox_widgets: Gtk.ToggleButton[] = [];
+  checkbox_anchors: number[] = [];
+
+  // Reentrancy guard: rebuilding buttons from a buffer "changed"
+  // handler must not re-enter itself if a nested change arrives.
+  refreshing_checkbox_widgets = false;
+
+  // Pending idle reposition (see position_checkbox_widgets).
+  checkbox_position_idle = 0;
+
+  checkbox_css: Gtk.CssProvider | null = null;
+
+  checkbox_frame_clock: Gdk.FrameClock | null = null;
 
   selector: StyleSelector;
 
@@ -64,6 +86,10 @@ export class Window extends Adw.ApplicationWindow {
     );
 
     this.connect("close-request", () => {
+      if (this.checkbox_position_idle) {
+        GLib.source_remove(this.checkbox_position_idle);
+        this.checkbox_position_idle = 0;
+      }
       if (this.deleted) return;
 
       if (this.view.note && this.view.note.content.trim().length === 0) {
@@ -103,6 +129,57 @@ export class Window extends Adw.ApplicationWindow {
     });
 
     this._text.buffer = this.view.buffer;
+
+    // Checkbox items are stored as `- [ ] …` text (prefix glyphs
+    // shrunk to zero width in this window, see
+    // WriteableStickyNote.update_checkbox_prefix_tags) with a real
+    // toggle-icon button overlaid where the prefix was. The buttons
+    // live in the window's GtkOverlay over the displayed _text widget
+    // (the view only lends it the buffer), rebuilt whenever the text
+    // changes and repositioned on scroll/resize.
+    // Applied to each button's own style context in
+    // rebuild_checkbox_widgets: a provider on _overlay (or _text)
+    // does not reliably cascade to overlay children, and without it
+    // the buttons keep Adwaita's default ~34px height/chrome — taller
+    // than a text line, with the icon centred between lines.
+    this.checkbox_css = new Gtk.CssProvider();
+    this.checkbox_css.load_from_data(
+      "button.sticky-checkbox-toggle, " +
+      "button.sticky-checkbox-toggle:checked, " +
+      "button.sticky-checkbox-toggle:hover, " +
+      "button.sticky-checkbox-toggle:active { background: none; box-shadow: none; border: none; padding: 0; min-width: 0; min-height: 0; }",
+      -1,
+    );
+    this.refresh_checkbox_widgets();
+    this.view.buffer.connect("changed", () =>
+      this.refresh_checkbox_widgets()
+    );
+    this._scrolled.get_vadjustment().connect("value-changed", () =>
+      this.position_checkbox_widgets()
+    );
+    this._scrolled.get_hadjustment().connect("value-changed", () =>
+      this.position_checkbox_widgets()
+    );
+    // GTK4 has no widget size-allocate signal; a viewport resize shows
+    // up as an adjustment page-size change, a font change relayouts.
+    this._scrolled.get_vadjustment().connect("notify::page-size", () =>
+      this.position_checkbox_widgets()
+    );
+    this._scrolled.get_hadjustment().connect("notify::page-size", () =>
+      this.position_checkbox_widgets()
+    );
+    settings.connect("changed::font", () =>
+      this.position_checkbox_widgets()
+    );
+    // Scroll/resize/font triggers can all fire before the text view's
+    // relayout lands (iter locations still describe the old frame), so
+    // also reposition after every painted frame — with the settled
+    // layout. Margin writes are change-guarded, so steady state costs
+    // a few comparisons per frame and causes no further invalidation.
+    this._text.connect("notify::frame-clock", () =>
+      this.attach_checkbox_frame_clock()
+    );
+    this.attach_checkbox_frame_clock();
 
     this.add_actions();
 
@@ -245,6 +322,149 @@ export class Window extends Adw.ApplicationWindow {
     }
   }
 
+  // Rebuild the overlay checkbox toggle buttons from the current
+  // `- [ ] …`/`- [x] …` lines, then position them over their lines.
+  // Rebuilding on every buffer change keeps offsets/states exact at
+  // the cost of recreating these small widgets (notes are short;
+  // view.ts rescans likewise).
+  refresh_checkbox_widgets() {
+    if (this.refreshing_checkbox_widgets) return;
+    this.refreshing_checkbox_widgets = true;
+    try {
+      this.rebuild_checkbox_widgets();
+    } finally {
+      this.refreshing_checkbox_widgets = false;
+    }
+  }
+
+  private rebuild_checkbox_widgets() {
+    for (const widget of this.checkbox_widgets) {
+      this._overlay.remove_overlay(widget);
+    }
+    this.checkbox_widgets = [];
+    this.checkbox_anchors = [];
+    if (!this.view?.note) return;
+
+    const buffer = this.view.buffer;
+    for (const line of this.view.checkbox_lines()) {
+      const button = new Gtk.ToggleButton();
+      button.add_css_class("sticky-checkbox-toggle");
+      if (this.checkbox_css) {
+        button.get_style_context().add_provider(
+          this.checkbox_css,
+          Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+      }
+      button.halign = Gtk.Align.START;
+      button.valign = Gtk.Align.START;
+      button.focusable = false;
+      button.focus_on_click = false;
+      button.active = line.checked;
+      const icon = Gtk.Image.new_from_icon_name(
+        line.checked
+          ? "format-text-checkbox-checked-symbolic"
+          : "format-text-checkbox-unchecked-symbolic",
+      );
+      icon.set_pixel_size(20);
+      button.set_child(icon);
+
+      const state_offset = line.stateOffset;
+      button.connect("toggled", () => {
+        const state_char = buffer
+          .get_iter_at_offset(state_offset)
+          .get_char();
+        const now_checked = state_char === "x" || state_char === "X";
+        if (button.active === now_checked) return;
+        // Writes the state char; the buffer "changed" handlers then
+        // re-derive strikethrough/shrunk prefixes and rebuild these
+        // buttons with the new icon (this one may already be gone).
+        this.view.toggle_checkbox_at(state_offset, now_checked);
+      });
+
+      this._overlay.add_overlay(button);
+      this.checkbox_widgets.push(button);
+      this.checkbox_anchors.push(line.anchorOffset);
+    }
+
+    this.position_checkbox_widgets();
+  }
+
+  // Place each toggle button over its line's (zero-width) prefix: the
+  // paragraph-indent tag shifted the line right by CHECKBOX_INDENT_PX,
+  // so the button goes that much left of the anchor iter's location,
+  // with the item text starting just after the button. Buttons for
+  // lines scrolled out of view are hidden (the overlay does not clip
+  // to the text view). buffer_to_window_coords(TEXT) on (iter x,
+  // line-top y) is exactly the overlay position (overlay and scrolled
+  // window share their origin) — verified against anchor-widget
+  // ground truth in the real window.
+  private attach_checkbox_frame_clock() {
+    if (this.checkbox_frame_clock) return;
+    const frame_clock = this._text.get_frame_clock();
+    if (!frame_clock) return;
+    this.checkbox_frame_clock = frame_clock;
+    frame_clock.connect("after-paint", () =>
+      this.position_checkbox_widgets_now()
+    );
+  }
+
+  position_checkbox_widgets() {
+    this.position_checkbox_widgets_now();
+
+    // Iter locations can be stale at trigger time (buffer changed /
+    // resize / first show all precede the text view's relayout), which
+    // left buttons offset by a line with no later trigger to correct
+    // them. Re-run once layout has settled, coalesced to one idle.
+    if (this.checkbox_position_idle) {
+      GLib.source_remove(this.checkbox_position_idle);
+    }
+    this.checkbox_position_idle = GLib.idle_add(
+      GLib.PRIORITY_DEFAULT_IDLE,
+      () => {
+        this.checkbox_position_idle = 0;
+        this.position_checkbox_widgets_now();
+        return GLib.SOURCE_REMOVE;
+      },
+    );
+  }
+
+  private position_checkbox_widgets_now() {
+    const buffer = this.view?.buffer;
+    if (!buffer) return;
+
+    const view_width = this._scrolled.get_allocated_width();
+    const view_height = this._scrolled.get_allocated_height();
+
+    this.checkbox_widgets.forEach((button, i) => {
+      const iter = buffer.get_iter_at_offset(this.checkbox_anchors[i]);
+      const rect = this._text.get_iter_location(iter);
+      // rect.y is the text baseline, not the line top; get_line_yrange
+      // gives the actual top (verified against anchor-widget truth).
+      const [line_top] = this._text.get_line_yrange(iter);
+      const [x, y] = this._text.buffer_to_window_coords(
+        Gtk.TextWindowType.TEXT,
+        rect.x,
+        line_top,
+      );
+      const margin_start = Math.max(0, x - CHECKBOX_INDENT_PX);
+      // margin-top rejects negatives, so a partially scrolled-off line
+      // (y < 0) is hidden below until it scrolls fully into view; its
+      // clamped margin is then already correct when it reappears.
+      const margin_top = Math.max(0, y);
+      if (button.margin_start !== margin_start) {
+        button.margin_start = margin_start;
+        button.queue_resize();
+      }
+      if (button.margin_top !== margin_top) {
+        button.margin_top = margin_top;
+        button.queue_resize();
+      }
+      button.visible =
+        y >= 0 && y < view_height &&
+        x - CHECKBOX_INDENT_PX < view_width;
+    });
+  }
+
   add_actions() {
     const delete_action = Gio.SimpleAction.new("delete", null);
     delete_action.connect("activate", () => this.delete());
@@ -255,6 +475,21 @@ export class Window extends Adw.ApplicationWindow {
       action.connect("activate", () => this.view.apply_tag(tag));
       this.add_action(action);
     }
+
+    // Checkbox list is a momentary conversion, not a formatting toggle:
+    // a mixed checked/unchecked list has no single active state, so it
+    // stays out of view.actions (and its toggle-button sync) on purpose.
+    const checkbox_action = Gio.SimpleAction.new("checkbox-list", null);
+    checkbox_action.connect("activate", () =>
+      this.view.toggle_checkbox_list()
+    );
+    this.add_action(checkbox_action);
+
+    const ordered_action = Gio.SimpleAction.new("ordered-list", null);
+    ordered_action.connect("activate", () =>
+      this.view.toggle_ordered_list()
+    );
+    this.add_action(ordered_action);
   }
 
   set_style(style: Style, is_init = false) {
@@ -276,6 +511,8 @@ GObject.registerClass(
     GTypeName: "StickyNoteWindow",
     InternalChildren: [
       "container",
+      "overlay",
+      "scrolled",
       "text",
       "bold_button",
       "underline_button",

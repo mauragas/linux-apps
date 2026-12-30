@@ -677,6 +677,17 @@ export class Application extends Adw.Application {
   vfunc_startup() {
     super.vfunc_startup();
 
+    // Resolve the bundled symbolic icons (format-text-*-symbolic) from
+    // the data gresource: the icon theme only searches its resource
+    // paths for them, and Adwaita happens to ship the bold/italic/…
+    // names but not the checkbox ones.
+    const display = Gdk.Display.get_default();
+    if (display) {
+      Gtk.IconTheme.get_for_display(display).add_resource_path(
+        "/io/github/mauragas/sticky-notes/icons",
+      );
+    }
+
     const style_manager = Adw.StyleManager.get_default();
     function setColorScheme() {
       const color_scheme = settings.get_int("color-scheme");

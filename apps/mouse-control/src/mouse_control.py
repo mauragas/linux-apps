@@ -2,9 +2,12 @@
 """mouse-control: GTK4/libadwaita settings UI.
 
 A drawn mouse map with clickable controls on the left,
-settings on the right. The UI only ever writes config.json (the daemon
+settings on the right. The UI only ever writes the config file (the daemon
 watches it and applies changes live) and reads a status snapshot the
-daemon writes to ~/.local/state/mouse-control/status.json.
+daemon writes to ~/.local/state/mouse-control/status.json. By default the
+config is ~/.config/mouse-control/config.json; the Data group at the
+bottom of the settings column can point it at a custom file instead (the
+default file then only holds the `config_path` pointer — see config.py).
 """
 
 import json
@@ -758,8 +761,24 @@ class MainWindow(Adw.ApplicationWindow):
     def __init__(self, app):
         super().__init__(application=app, title="Mouse Control")
         self.set_default_size(980, 940)
-        self.config_path = cfgmod.CONFIG_PATH
-        self.config, _ = cfgmod.load_config(self.config_path)
+        self._loading = False  # guards reload-in-place (see Data group)
+        self._custom_path = cfgmod.read_pointer()
+        self._data_blocked = False
+        if self._custom_path:
+            exists, valid, _err = cfgmod.probe_config_file(self._custom_path)
+            if exists and not valid:
+                # Corrupt custom file (sticky-notes' blocked mode): never
+                # overwrite it; work from built-in storage until the user
+                # fixes/replaces the file or clears the setting.
+                self._data_blocked = True
+                self.config_path = cfgmod.CONFIG_PATH
+                self.config, _ = cfgmod.load_config(cfgmod.CONFIG_PATH)
+            else:
+                self.config_path = self._custom_path
+                self.config, _ = cfgmod.load_config(self.config_path)
+        else:
+            self.config_path = cfgmod.CONFIG_PATH
+            self.config, _ = cfgmod.load_config(self.config_path)
 
         toolbar = Adw.ToolbarView()
         header = Adw.HeaderBar()
@@ -921,6 +940,78 @@ class MainWindow(Adw.ApplicationWindow):
         tw_group.add(self._tw_invert)
         right.append(tw_group)
 
+        # -- Data (custom config file) -------------------------------------
+        # Mirrors sticky-notes Preferences -> Data: all settings in one
+        # JSON file at a user-chosen path (handy for backups; re-Set the
+        # same path after a reinstall to restore). The path itself is the
+        # `config_path` pointer in the default file (config.py); switching
+        # is live for both this UI and the daemon, no restart.
+        data_group = Adw.PreferencesGroup(
+            title="Data",
+            description="Store all mouse settings in a single file — handy "
+                        "for backups. After a reinstall, set the same path "
+                        "again to restore everything. Selecting a folder "
+                        "uses mouse-control.json inside it.")
+        self._data_row = Adw.ActionRow(title="Config File")
+        self._data_entry = Gtk.Entry(
+            text=self._custom_path,
+            width_chars=30,
+            placeholder_text="No file — built-in storage",
+            tooltip_text="Path to the JSON config file, or a folder "
+                         "containing mouse-control.json")
+        self._data_entry.set_valign(Gtk.Align.CENTER)
+        self._data_entry.connect("changed", self._on_data_entry_changed)
+        self._data_entry.connect("activate", self._on_data_entry_activate)
+        self._data_row.add_suffix(self._data_entry)
+
+        choose_button = Gtk.MenuButton(
+            icon_name="folder-open-symbolic",
+            tooltip_text="Choose Folder or File…",
+            valign=Gtk.Align.CENTER)
+        choose_button.add_css_class("flat")
+        choose_popover = Gtk.Popover()
+        choose_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        choose_box.set_margin_top(6)
+        choose_box.set_margin_bottom(6)
+        choose_box.set_margin_start(6)
+        choose_box.set_margin_end(6)
+        choose_folder_button = Gtk.Button(label="Choose Folder…",
+                                          tooltip_text="Use mouse-control.json "
+                                                       "in the selected folder")
+        choose_folder_button.add_css_class("flat")
+        choose_file_button = Gtk.Button(label="Choose Existing File…",
+                                        tooltip_text="Pick a config file to "
+                                                     "restore from")
+        choose_file_button.add_css_class("flat")
+        choose_folder_button.connect(
+            "clicked", lambda _b: self._choose_data_path(choose_popover, folder=True))
+        choose_file_button.connect(
+            "clicked", lambda _b: self._choose_data_path(choose_popover, folder=False))
+        choose_box.append(choose_folder_button)
+        choose_box.append(choose_file_button)
+        choose_popover.set_child(choose_box)
+        choose_button.set_popover(choose_popover)
+        self._data_row.add_suffix(choose_button)
+
+        self._data_set_btn = Gtk.Button(
+            label="Set", tooltip_text="Use this config file",
+            valign=Gtk.Align.CENTER)
+        self._data_set_btn.add_css_class("flat")
+        self._data_set_btn.connect("clicked", self._on_data_set_clicked)
+        self._data_row.add_suffix(self._data_set_btn)
+
+        self._data_clear_btn = Gtk.Button(
+            label="Clear", tooltip_text="Stop using the config file",
+            valign=Gtk.Align.CENTER)
+        self._data_clear_btn.add_css_class("flat")
+        self._data_clear_btn.connect(
+            "clicked", lambda _b: self._apply_data_path(""))
+        self._data_row.add_suffix(self._data_clear_btn)
+
+        data_group.add(self._data_row)
+        right.append(data_group)
+        self._refresh_data_row()
+
         right_scroll = Gtk.ScrolledWindow()
         right_scroll.set_overlay_scrolling(False)
         right_scroll.set_child(right)
@@ -934,7 +1025,15 @@ class MainWindow(Adw.ApplicationWindow):
     # -- config persistence ---------------------------------------------------
 
     def _save(self):
-        self.config = cfgmod.save_config(self.config, self.config_path)
+        if self._data_blocked:
+            # Built-in fallback while the custom file is unreadable: save
+            # to the default file, then restore the pointer in it (the
+            # save strips it) so the custom path is not lost.
+            self.config = cfgmod.save_config(self.config, cfgmod.CONFIG_PATH)
+            if self._custom_path:
+                cfgmod.write_pointer(self._custom_path)
+        else:
+            self.config = cfgmod.save_config(self.config, self.config_path)
         self._refresh_rows()
 
     def _refresh_rows(self):
@@ -944,6 +1043,201 @@ class MainWindow(Adw.ApplicationWindow):
         for side in ("left", "right"):
             act = self.config["thumbwheel"].get(side)
             self._control_rows["thumb_" + side].set_subtitle(action_summary(act))
+
+    # -- custom config file (Data group) --------------------------------------
+
+    def _load_config_into_widgets(self):
+        """Push self.config into every settings widget (reload in place
+        after switching files). Guarded so handlers don't save the
+        half-updated widget state back into the new file."""
+        self._loading = True
+        try:
+            self._dpi_spin.set_value(self.config["dpi"])
+            self._cycle_entry.set_text(
+                ", ".join(str(v) for v in self.config.get("dpi_cycle", [])))
+            self._ss_on.set_active(bool(self.config["smartshift"]["on"]))
+            self._ss_thr.set_value(self.config["smartshift"]["threshold"])
+            self._ss_tor.set_value(self.config["smartshift"]["torque"])
+            self._hs_on.set_active(bool(self.config["hires_scroll"]["on"]))
+            self._hs_inv.set_active(bool(self.config["hires_scroll"]["invert"]))
+            self._hs_mult.set_value(self.config["hires_scroll"]["multiplier"])
+            self._tw_divert.set_active(
+                bool(self.config["thumbwheel"].get("divert")))
+            self._tw_invert.set_active(
+                bool(self.config["thumbwheel"].get("invert")))
+        finally:
+            self._loading = False
+        self._refresh_rows()
+
+    def _refresh_data_row(self):
+        if self._data_blocked:
+            self._data_row.set_subtitle(
+                "The config file is unreadable — using built-in storage. "
+                "Fix or replace the file, then set the path again.")
+        elif self._custom_path:
+            self._data_row.set_subtitle(
+                "All mouse settings are stored in this file.")
+        else:
+            self._data_row.set_subtitle(
+                "Not using a config file — settings are kept in the "
+                "built-in file.")
+        self._data_clear_btn.set_visible(bool(self._custom_path))
+        if not self._data_entry.has_focus():
+            self._data_entry.set_text(self._custom_path)
+        self._sync_data_set_sensitivity()
+
+    def _sync_data_set_sensitivity(self, *_a):
+        self._data_set_btn.set_sensitive(
+            self._data_blocked
+            or cfgmod.resolve_config_path(self._data_entry.get_text())
+            != self._custom_path)
+
+    def _on_data_entry_changed(self, *_a):
+        self._sync_data_set_sensitivity()
+
+    def _on_data_entry_activate(self, *_a):
+        self._apply_data_path(self._data_entry.get_text())
+
+    def _on_data_set_clicked(self, *_a):
+        self._apply_data_path(self._data_entry.get_text())
+
+    def _choose_data_path(self, popover, folder=False):
+        popover.popdown()
+        dialog = Gtk.FileDialog(
+            title="Choose Folder" if folder else "Choose Config File",
+            accept_label="Select")
+
+        def _done(_dlg, result, _user_data=None):
+            # GtkFileDialog async callbacks get (dialog, result, user_data)
+            # from PyGObject — a 2-arg def raises TypeError and the choice
+            # is silently lost (entry never filled, Set stays disabled).
+            try:
+                picked = (dialog.select_folder_finish(result) if folder
+                          else dialog.open_finish(result))
+            except GLib.Error:
+                return  # chooser cancelled/dismissed; keep entry as-is
+            except Exception:
+                log.exception("file chooser failed")
+                return
+            path = picked.get_path()
+            if path:
+                resolved = cfgmod.resolve_config_path(path)
+                self._data_entry.set_text(resolved)
+                self._sync_data_set_sensitivity()
+
+        if folder:
+            dialog.select_folder(self, None, _done, None)
+        else:
+            dialog.open(self, None, _done, None)
+
+    def _show_data_dialog(self, title, body, confirm_label=None,
+                          destructive=False, on_confirm=None):
+        """One-shot confirm/info dialog (Adw.AlertDialog where available,
+        Adw.MessageDialog otherwise — same response-id protocol)."""
+        if hasattr(Adw, "AlertDialog"):
+            dlg = Adw.AlertDialog.new(title, body)
+        else:
+            dlg = Adw.MessageDialog.new(self, title, body)
+        if confirm_label:
+            dlg.add_response("cancel", "Cancel")
+            dlg.add_response("confirm", confirm_label)
+            if destructive:
+                dlg.set_response_appearance(
+                    "confirm", Adw.ResponseAppearance.DESTRUCTIVE)
+            dlg.set_default_response("cancel")
+            dlg.set_close_response("cancel")
+        else:
+            dlg.add_response("ok", "OK")
+            dlg.set_default_response("ok")
+            dlg.set_close_response("ok")
+
+        def _response(_dlg, response):
+            if response == "confirm" and on_confirm is not None:
+                on_confirm()
+
+        dlg.connect("response", _response)
+        dlg.present(self)
+
+    def _data_error_dialog(self, target, error):
+        self._show_data_dialog(
+            "Cannot Use This File",
+            "“{}” is not a valid Mouse Control config file ({}). "
+            "Nothing was changed.".format(target, error or "invalid format"))
+
+    def _apply_data_path(self, entered):
+        target = cfgmod.resolve_config_path(entered)
+        if target == self._custom_path and not self._data_blocked:
+            return
+        if not target:
+            self._show_data_dialog(
+                "Stop Using the Config File?",
+                "Mouse settings will be stored in the built-in location "
+                "again. The config file itself is left untouched, and "
+                "changes made from now on will not be written to it.",
+                "Use Built-in Storage", destructive=True,
+                on_confirm=self._clear_data_path)
+            return
+        exists, valid, error = cfgmod.probe_config_file(target)
+        if exists and not valid:
+            self._data_error_dialog(target, error)
+            return
+        if exists:
+            self._show_data_dialog(
+                "Use This Config File?",
+                "“{}” will replace the settings currently loaded (their "
+                "copies in the old location are kept). Applies immediately "
+                "— no restart needed.".format(target),
+                "Use File", destructive=True,
+                on_confirm=lambda: self._use_existing_data_file(target))
+            return
+        self._show_data_dialog(
+            "Create Config File?",
+            "“{}” does not exist yet. It will be created with your "
+            "current settings.".format(target),
+            "Create", on_confirm=lambda: self._create_data_file(target))
+
+    def _use_existing_data_file(self, target):
+        try:
+            cfgmod.write_pointer(target)
+        except OSError as exc:
+            self._data_error_dialog(target, str(exc))
+            return
+        self._custom_path = target
+        self.config_path = target
+        self._data_blocked = False
+        self.config, _ = cfgmod.load_config(target)
+        self._load_config_into_widgets()
+        self._refresh_data_row()
+
+    def _create_data_file(self, target):
+        try:
+            # Seed the target first, then the pointer: the daemon must
+            # never see a pointer to a missing file.
+            self.config = cfgmod.save_config(self.config, target)
+            cfgmod.write_pointer(target)
+        except OSError as exc:
+            self._data_error_dialog(target, str(exc))
+            return
+        self._custom_path = target
+        self.config_path = target
+        self._data_blocked = False
+        self._refresh_data_row()
+
+    def _clear_data_path(self):
+        # One atomic replace of the default file: current settings, no
+        # pointer key — seed + unpointer in a single step for the daemon.
+        try:
+            self.config = cfgmod.save_config(self.config, cfgmod.CONFIG_PATH)
+        except OSError as exc:
+            self._show_data_dialog(
+                "Cannot Use Built-in Storage",
+                "Writing {} failed ({}). Nothing was changed.".format(
+                    cfgmod.CONFIG_PATH, exc))
+            return
+        self._custom_path = ""
+        self.config_path = cfgmod.CONFIG_PATH
+        self._data_blocked = False
+        self._refresh_data_row()
 
     # -- editors ----------------------------------------------------------------
 
@@ -988,10 +1282,14 @@ class MainWindow(Adw.ApplicationWindow):
     # -- scalar settings -----------------------------------------------------------
 
     def _on_dpi_changed(self, spin):
+        if getattr(self, "_loading", False):
+            return
         self.config["dpi"] = int(spin.get_value())
         self._save()
 
     def _on_cycle_changed(self, entry):
+        if getattr(self, "_loading", False):
+            return
         vals = []
         for part in entry.get_text().replace(";", ",").split(","):
             part = part.strip()
@@ -1004,6 +1302,8 @@ class MainWindow(Adw.ApplicationWindow):
             self._save()
 
     def _on_smartshift_changed(self, *_a):
+        if getattr(self, "_loading", False):
+            return
         self.config["smartshift"] = {
             "on": bool(self._ss_on.get_active()),
             "threshold": int(self._ss_thr.get_value()),
@@ -1012,6 +1312,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._save()
 
     def _on_hires_changed(self, *_a):
+        if getattr(self, "_loading", False):
+            return
         self.config["hires_scroll"] = {
             "on": bool(self._hs_on.get_active()),
             "invert": bool(self._hs_inv.get_active()),
@@ -1020,6 +1322,8 @@ class MainWindow(Adw.ApplicationWindow):
         self._save()
 
     def _on_thumb_changed(self, *_a):
+        if getattr(self, "_loading", False):
+            return
         self.config["thumbwheel"]["divert"] = bool(self._tw_divert.get_active())
         self.config["thumbwheel"]["invert"] = bool(self._tw_invert.get_active())
         self._save()

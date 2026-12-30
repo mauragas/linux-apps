@@ -12,7 +12,10 @@ Initialization contract (see README "Why the daemon never restarts devices"):
 2. Poll for the MX Master 3S (hidraw node + evdev node), grab it, apply
    config.json via HID++, and forward events through the virtual device.
 3. Watch config.json (mtime); apply changes live. The daemon is never
-   restarted for a settings change.
+   restarted for a settings change. When the default config carries a
+   `config_path` pointer (custom config file, see config.py), the daemon
+   follows it live the same way — the pointer is re-read on every poll, so
+   switching files in the UI needs no restart either.
 
 The daemon must never die because of device errors: every input-path
 failure is logged and retried. The only orderly exit is SIGTERM/SIGINT
@@ -88,9 +91,15 @@ def low_battery_band(level, effective_status, notified_band):
 
 
 class MouseDaemon:
-    def __init__(self, config_path):
-        self.config_path = config_path
-        self.config, self.config_mtime = cfgmod.load_config(config_path)
+    def __init__(self, config_path=None):
+        # config_path is an explicit override (--config); without it the
+        # effective file comes from the default file's `config_path`
+        # pointer (see config.effective_config_path).
+        self._config_override = config_path
+        self._default_config_path = cfgmod.CONFIG_PATH
+        self.config_path = cfgmod.effective_config_path(
+            self._default_config_path, override=config_path)
+        self.config, self.config_mtime = cfgmod.load_config(self.config_path)
         self.virtual = None
         self.hidpp = None
         self.phys = None
@@ -357,6 +366,9 @@ class MouseDaemon:
         except Exception:
             log.warning("no ThumbWheel notifications", exc_info=True)
 
+        # Honor a pointer switch (or edit) made while disconnected before
+        # applying anything: the poll loop only reloads while connected.
+        self._maybe_reload_config()
         self._apply_config()
         self._set_status(connected=True, device_name=name)
         self._refresh_status()
@@ -521,18 +533,48 @@ class MouseDaemon:
     # -- config watch -----------------------------------------------------------
 
     def _maybe_reload_config(self):
+        # Re-resolve the pointer on every poll: switching the custom
+        # config file in the UI rewrites the default file (the pointer
+        # stub), and the daemon must follow it live — never restart.
+        override = getattr(self, "_config_override", None)
+        default_path = getattr(self, "_default_config_path", cfgmod.CONFIG_PATH)
+        new_path = cfgmod.effective_config_path(default_path, override=override)
+        path_changed = new_path != self.config_path
         try:
-            mtime = os.stat(self.config_path).st_mtime
+            mtime = os.stat(new_path).st_mtime
         except OSError:
+            mtime = None
+        if not path_changed and self.config_mtime is not None \
+                and mtime == self.config_mtime:
             return
-        if self.config_mtime is None or mtime != self.config_mtime:
-            new_cfg, _ = cfgmod.load_config(self.config_path)
-            self.config = new_cfg
+        if mtime is None:
+            if path_changed:
+                # Pointer to a file that does not exist (yet): the UI
+                # seeds the target before writing the pointer, so this is
+                # a hand-edit race. Keep the current config.
+                log.warning("config file %s does not exist; "
+                            "keeping current config", new_path)
+            return
+        exists, valid, error = cfgmod.probe_config_file(new_path)
+        if exists and not valid:
+            # Unreadable/corrupt effective file: keep the last-good config
+            # rather than falling back to defaults (and never write — the
+            # daemon only reads). Record path+mtime so the poll loop does
+            # not re-log every iteration; fixing the file bumps its mtime
+            # and the next poll picks it up.
+            log.warning("config file %s is unreadable (%s); "
+                        "keeping current config", new_path, error)
+            self.config_path = new_path
             self.config_mtime = mtime
-            log.info("config reloaded from %s", self.config_path)
-            if self.hidpp is not None:
-                self._apply_config()
-            self._refresh_status()
+            return
+        new_cfg, new_mtime = cfgmod.load_config(new_path)
+        self.config = new_cfg
+        self.config_path = new_path
+        self.config_mtime = new_mtime if new_mtime is not None else mtime
+        log.info("config reloaded from %s", self.config_path)
+        if self.hidpp is not None:
+            self._apply_config()
+        self._refresh_status()
 
     # -- main loop ----------------------------------------------------------------
 
@@ -551,7 +593,7 @@ class MouseDaemon:
         self.executor.on_state_change = self._mark_status_dirty
         self._write_status_file(force=True)
         log.info("mouse-controld started (virtual input ready); "
-                 "waiting for mouse")
+                 "config: %s; waiting for mouse", self.config_path)
 
         attempt = 0
         try:
@@ -610,8 +652,10 @@ class MouseDaemon:
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="mouse-controld")
-    ap.add_argument("--config", default=cfgmod.CONFIG_PATH,
-                    help="config file path (default: %(default)s)")
+    ap.add_argument("--config", default=None,
+                    help="config file path (default: the default config's "
+                         "config_path pointer, else ~/.config/mouse-control/"
+                         "config.json)")
     ap.add_argument("--verbose", action="store_true", help="debug logging")
     ap.add_argument("--probe", action="store_true",
                     help="print a HID++ probe of the mouse and exit")
@@ -630,8 +674,14 @@ def main(argv=None):
             print(json.dumps(dev.probe(), indent=2, default=str))
         return 0
 
+    # ensure_config(None) seeds the pointer-indirected effective file;
+    # an explicit --config seeds just that file.
     cfgmod.ensure_config(args.config)
     daemon = MouseDaemon(args.config)
+    _exists, _valid, _error = cfgmod.probe_config_file(daemon.config_path)
+    if _exists and not _valid:
+        log.warning("config file %s is unreadable (%s); "
+                    "starting with shipped defaults", daemon.config_path, _error)
 
     def _handle(signum, _frame):
         log.info("signal %d received; stopping", signum)

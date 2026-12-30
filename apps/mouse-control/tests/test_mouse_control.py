@@ -359,6 +359,182 @@ def test_super_keypress_executor_events():
     assert fake.sent == [[(EV_KEY, meta, 1)], [(EV_KEY, meta, 0)]]
 
 
+def test_resolve_config_path():
+    import tempfile
+    assert cfgmod.resolve_config_path("") == ""
+    assert cfgmod.resolve_config_path("   ") == ""
+    with tempfile.TemporaryDirectory() as td:
+        # existing directory -> mouse-control.json inside it
+        assert cfgmod.resolve_config_path(td) == os.path.join(
+            td, "mouse-control.json")
+        # trailing slash on a not-yet-created folder -> same
+        ghost = os.path.join(td, "ghost") + "/"
+        assert cfgmod.resolve_config_path(ghost) == os.path.join(
+            td, "ghost", "mouse-control.json")
+        # plain file path unchanged (but absolute)
+        f = os.path.join(td, "mine.json")
+        assert cfgmod.resolve_config_path(f) == f
+
+
+def test_resolve_config_path_expands_home():
+    old_home = os.environ.get("HOME")
+    try:
+        os.environ["HOME"] = "/tmp/fakehome-mc-test"
+        assert cfgmod.resolve_config_path("~/x.json") == \
+            "/tmp/fakehome-mc-test/x.json"
+        assert cfgmod.resolve_config_path("~") == os.path.join(
+            "/tmp/fakehome-mc-test", "mouse-control.json")
+    finally:
+        if old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = old_home
+
+
+def test_pointer_roundtrip_and_effective_path():
+    import json
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        default = os.path.join(td, "config.json")
+        target = os.path.join(td, "backup", "mouse-control.json")
+        assert cfgmod.read_pointer(default) == ""  # missing file
+        assert cfgmod.effective_config_path(default) == default
+        cfgmod.write_pointer(target, default)
+        assert cfgmod.read_pointer(default) == target
+        assert cfgmod.effective_config_path(default) == target
+        # explicit override (--config) beats the pointer
+        other = os.path.join(td, "other.json")
+        assert cfgmod.effective_config_path(default, override=other) == other
+        # clearing removes only the pointer key, other keys preserved
+        with open(default, "r") as fh:
+            raw = json.load(fh)
+        raw["dpi"] = 800
+        with open(default, "w") as fh:
+            json.dump(raw, fh)
+        cfgmod.write_pointer("", default)
+        assert cfgmod.read_pointer(default) == ""
+        assert cfgmod.effective_config_path(default) == default
+        with open(default, "r") as fh:
+            assert json.load(fh)["dpi"] == 800
+        # pointer to the default file itself counts as built-in
+        cfgmod.write_pointer(default, default)
+        assert cfgmod.read_pointer(default) == ""
+        # corrupt stub -> built-in, no crash
+        with open(default, "w") as fh:
+            fh.write("{nope")
+        assert cfgmod.read_pointer(default) == ""
+        assert cfgmod.effective_config_path(default) == default
+
+
+def test_probe_config_file():
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        missing = os.path.join(td, "nope.json")
+        assert cfgmod.probe_config_file(missing) == (False, False, "")
+        good = os.path.join(td, "good.json")
+        with open(good, "w") as fh:
+            fh.write('{"dpi": 800}')
+        assert cfgmod.probe_config_file(good) == (True, True, "")
+        bad = os.path.join(td, "bad.json")
+        with open(bad, "w") as fh:
+            fh.write("{nope")
+        exists, valid, error = cfgmod.probe_config_file(bad)
+        assert exists and not valid and error
+        lst = os.path.join(td, "list.json")
+        with open(lst, "w") as fh:
+            fh.write("[1, 2]")
+        exists, valid, error = cfgmod.probe_config_file(lst)
+        assert exists and not valid and "object" in error
+
+
+def test_config_path_key_never_in_saved_settings():
+    import json
+    import tempfile
+    # A hand-written pointer inside a settings file is ignored on load...
+    cfg = cfgmod.normalize_config({"dpi": 800, "config_path": "/somewhere/x.json"})
+    assert cfg["dpi"] == 800 and "config_path" not in cfg
+    # ...and never persisted when saving settings anywhere.
+    with tempfile.TemporaryDirectory() as td:
+        path = os.path.join(td, "nested", "deep", "c.json")
+        cfg["config_path"] = "/somewhere/x.json"
+        cfgmod.save_config(cfg, path)  # parents created on demand
+        with open(path) as fh:
+            assert "config_path" not in json.load(fh)
+
+
+def test_ensure_config_preserves_pointer_stub():
+    import json
+    import tempfile
+    # Regression: install.sh's no-arg ensure must not overwrite a pointer
+    # stub with shipped defaults, and must seed a missing custom target.
+    # Exercise it against a temp CONFIG_PATH by re-pointing the module
+    # globals the helpers default to.
+    with tempfile.TemporaryDirectory() as td:
+        default = os.path.join(td, "config.json")
+        target = os.path.join(td, "elsewhere", "mouse-control.json")
+        with open(default, "w") as fh:
+            json.dump({"config_path": target}, fh)
+        old_default, old_dir = cfgmod.CONFIG_PATH, cfgmod.CONFIG_DIR
+        cfgmod.CONFIG_PATH = default
+        try:
+            cfg, _mtime = cfgmod.ensure_config()
+        finally:
+            cfgmod.CONFIG_PATH = old_default
+        with open(default) as fh:
+            assert json.load(fh) == {"config_path": target}  # stub intact
+        assert os.path.exists(target)                   # seeded
+        with open(target) as fh:
+            assert json.load(fh)["dpi"] == 1000         # shipped defaults
+        assert cfg["dpi"] == 1000
+
+
+def test_daemon_follows_pointer_switch_and_keeps_last_good():
+    import json
+    import tempfile
+    import time
+    import mouse_controld as M
+    with tempfile.TemporaryDirectory() as td:
+        default = os.path.join(td, "config.json")
+        custom = os.path.join(td, "mouse-control.json")
+        with open(custom, "w") as fh:
+            json.dump({"dpi": 1600}, fh)
+        cfgmod.save_config({"dpi": 400}, default)
+
+        d = M.MouseDaemon.__new__(M.MouseDaemon)
+        d._config_override = None
+        d._default_config_path = default
+        d.config_path = default
+        d.config, d.config_mtime = cfgmod.load_config(default)
+        assert d.config["dpi"] == 400
+        d.hidpp = None  # _apply_config/_refresh_status stay out of the way
+
+        # UI switches: pointer stub replaces the default file.
+        cfgmod.write_pointer(custom, default)
+        d._maybe_reload_config()
+        assert d.config_path == custom
+        assert d.config["dpi"] == 1600
+
+        # Custom file becomes corrupt: last-good config kept, not defaults.
+        with open(custom, "w") as fh:
+            fh.write("{broken")
+        time.sleep(0.02)  # ensure a distinct mtime
+        d._maybe_reload_config()
+        assert d.config["dpi"] == 1600
+
+        # Fixing the file is picked up again.
+        with open(custom, "w") as fh:
+            json.dump({"dpi": 3200}, fh)
+        time.sleep(0.02)
+        d._maybe_reload_config()
+        assert d.config["dpi"] == 3200
+
+        # Clearing the pointer (default reseeded with settings) switches back.
+        cfgmod.save_config({"dpi": 800}, default)
+        d._maybe_reload_config()
+        assert d.config_path == default
+        assert d.config["dpi"] == 800
+
+
 if __name__ == "__main__":
     fns = [(k, v) for k, v in sorted(globals().items())
            if k.startswith("test_") and callable(v)]

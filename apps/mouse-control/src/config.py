@@ -5,6 +5,16 @@ The config lives at ~/.config/mouse-control/config.json. The GTK UI writes
 it; mouse-controld polls its mtime and applies changes live, so neither
 side needs privileges beyond the user's own files.
 
+Custom config file (Preferences-style Data setting, like sticky-notes):
+the default file may carry a `config_path` pointer key naming another JSON
+file that then holds *all* settings (handy for backups; after a reinstall,
+set the same path again to restore). While a pointer is set the custom
+file is authoritative (the default file keeps its last built-in settings
+snapshot next to the pointer, used only as the blocked-mode fallback);
+the pointer itself is never stored inside the custom file and is stripped
+from loaded settings. Selecting a folder means `mouse-control.json`
+inside it.
+
 Shipped defaults:
 
     dpi 1000; SmartShift on threshold 20 torque 50; HiRes on invert off
@@ -34,6 +44,14 @@ CONFIG_DIR = os.path.join(
     APP_NAME,
 )
 CONFIG_PATH = os.path.join(CONFIG_DIR, "config.json")
+
+# File name used when the configured path is a folder (sticky-notes uses
+# "sticky-notes.json" the same way). Keep in sync with the UI copy.
+FOLDER_CONFIG_FILENAME = "mouse-control.json"
+
+# Key in the *default* file that points at the custom config file. Never
+# present in the active (normalized) settings.
+POINTER_KEY = "config_path"
 
 # Daemon status snapshot (connected/battery/DPI/host), written by
 # mouse-controld and read by the UI. Kept deliberately boring: a JSON
@@ -248,7 +266,9 @@ def load_config(path=CONFIG_PATH):
 def save_config(cfg, path=CONFIG_PATH):
     """Atomically write *cfg* (normalized first) to *path*."""
     cfg = normalize_config(cfg)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    dirname = os.path.dirname(path)
+    if dirname:
+        os.makedirs(dirname, exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(cfg, fh, indent=2, sort_keys=True)
@@ -257,8 +277,125 @@ def save_config(cfg, path=CONFIG_PATH):
     return cfg
 
 
-def ensure_config(path=CONFIG_PATH):
-    """Create the config file with shipped defaults if it does not exist."""
-    if not os.path.exists(path):
-        save_config(default_config(), path)
-    return load_config(path)
+def resolve_config_path(path):
+    """Resolve a user-supplied path to the config *file* it denotes.
+
+    "" stays ""; a folder (existing directory, or carrying a trailing
+    slash) gains FOLDER_CONFIG_FILENAME; anything else is the file path.
+    `~` is expanded and the result made absolute (UI and daemon run with
+    different cwds, so a stored relative pointer would break)."""
+    if not path or not str(path).strip():
+        return ""
+    raw = str(path).strip()
+    is_folder = raw.endswith("/") or raw.endswith(os.sep) or raw == "~"
+    expanded = os.path.expanduser(raw)
+    resolved = os.path.abspath(expanded)
+    if is_folder or os.path.isdir(resolved):
+        return os.path.join(resolved, FOLDER_CONFIG_FILENAME)
+    return resolved
+
+
+def _read_raw_json(path):
+    """Parsed JSON at *path*, or None when missing/unreadable/non-JSON."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def read_pointer(default_path=None):
+    """Custom config path recorded in the default file ("" = built-in).
+
+    Mirrors sticky-notes' bootstrap `data-file-path` setting: the pointer
+    lives outside the data file itself, so it can be re-set after a
+    reinstall to restore an existing backup file. A pointer resolving to
+    the default file itself counts as built-in."""
+    if default_path is None:
+        default_path = CONFIG_PATH
+    raw = _read_raw_json(default_path)
+    if not isinstance(raw, dict):
+        return ""
+    value = raw.get(POINTER_KEY)
+    if not isinstance(value, str) or not value.strip():
+        return ""
+    resolved = resolve_config_path(value)
+    if resolved == os.path.abspath(default_path):
+        return ""
+    return resolved
+
+
+def effective_config_path(default_path=None, override=None):
+    """The file actually holding settings: explicit override (daemon
+    --config) wins, then the default file's pointer, then the default."""
+    if default_path is None:
+        default_path = CONFIG_PATH
+    if override:
+        return resolve_config_path(override) or os.path.abspath(override)
+    pointer = read_pointer(default_path)
+    return pointer or default_path
+
+
+def write_pointer(resolved_path, default_path=None):
+    """Atomically record (or, with "", clear) the pointer in the default
+    file, preserving any other keys already there."""
+    if default_path is None:
+        default_path = CONFIG_PATH
+    raw = _read_raw_json(default_path)
+    data = dict(raw) if isinstance(raw, dict) else {}
+    if resolved_path:
+        data[POINTER_KEY] = resolved_path
+    else:
+        data.pop(POINTER_KEY, None)
+    dirname = os.path.dirname(default_path)
+    if dirname:
+        os.makedirs(dirname, exist_ok=True)
+    tmp = default_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+    os.replace(tmp, default_path)
+
+
+def probe_config_file(path):
+    """Inspect a candidate config file without modifying anything.
+
+    Returns (exists, valid, error). Valid means: parses as JSON and is an
+    object — settings values themselves are lenient (`normalize_config`
+    repairs them), so only unparseable/non-object files are rejected,
+    mirroring sticky-notes' probe of its data file."""
+    if not path or not os.path.exists(path):
+        return False, False, ""
+    if os.path.isdir(path):
+        return True, False, "path is a folder"
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError) as exc:
+        return True, False, str(exc)
+    if not isinstance(raw, dict):
+        return True, False, "expected a JSON object"
+    return True, True, ""
+
+
+def ensure_config(path=None):
+    """Create the config file(s) with shipped defaults if absent.
+
+    No-arg form (install.sh): make sure the *default* file exists (never
+    overwriting an existing pointer stub), then make sure the effective
+    file exists — seeding a pointed-at but missing custom file from the
+    default file's settings when it still has some, else shipped defaults.
+    Returns ((config, mtime) for the effective file). An explicit *path*
+    keeps the old behavior: create just that file if absent."""
+    if path is not None:
+        if not os.path.exists(path):
+            save_config(default_config(), path)
+        return load_config(path)
+    if not os.path.exists(CONFIG_PATH):
+        save_config(default_config(), CONFIG_PATH)
+    effective = effective_config_path()
+    if effective != CONFIG_PATH and not os.path.exists(effective):
+        raw = _read_raw_json(CONFIG_PATH)
+        seed = normalize_config(raw) if isinstance(raw, dict) else default_config()
+        save_config(seed, effective)
+    return load_config(effective)

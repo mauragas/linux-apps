@@ -839,6 +839,56 @@ class ActualFanStatusTests(unittest.TestCase):
         self.assertTrue(status["fanStatusKnown"])
         self.assertEqual(status["rpm"], 0)
 
+    def test_read_actual_fan_status_retries_missing_hidraw_node(self) -> None:
+        # Regression: every fan-curve write briefly recreates the hidraw
+        # node, so opens can fail with FileNotFoundError (not just
+        # PermissionError). That must be retried/reported unknown, not
+        # propagate and crash the daemon (red/green blink on each restart).
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fd = os.open(Path(temp_dir) / "fake-hidraw", os.O_RDWR | os.O_CREAT)
+            with mock.patch.object(
+                cooling_pad_hid,
+                "open_device",
+                side_effect=[
+                    FileNotFoundError(2, "No such file or directory", "/dev/hidraw7"),
+                    fd,
+                ],
+            ) as open_device, \
+                 mock.patch.object(
+                     cooling_pad_hid, "send_razer_report", return_value=_fan_value_response(21)
+                 ), \
+                 mock.patch.object(cooling_pad_hid.time, "sleep") as sleep:
+                status = cooling_pad_hid.read_actual_fan_status(self._info())
+
+        self.assertEqual(open_device.call_count, 2)
+        sleep.assert_called_once_with(cooling_pad_hid.ACTUAL_FAN_READ_RETRY_SECONDS)
+        self.assertTrue(status["fanStatusKnown"])
+        self.assertEqual(status["rpm"], 1050)
+
+    def test_read_actual_fan_status_persistent_missing_node_is_unknown(self) -> None:
+        with mock.patch.object(
+            cooling_pad_hid,
+            "open_device",
+            side_effect=FileNotFoundError(2, "No such file or directory", "/dev/hidraw7"),
+        ), mock.patch.object(cooling_pad_hid.time, "sleep"):
+            status = cooling_pad_hid.read_actual_fan_status(self._info())
+
+        self.assertFalse(status["fanStatusKnown"])
+        self.assertIn("hidraw7", str(status["fanReadError"]))
+
+    def test_write_static_color_missing_hidraw_node_is_error_result(self) -> None:
+        with mock.patch.object(
+            cooling_pad_hid, "find_cooling_pad_device", return_value=self._info()
+        ), mock.patch.object(
+            cooling_pad_hid,
+            "open_device",
+            side_effect=FileNotFoundError(2, "No such file or directory", "/dev/hidraw7"),
+        ):
+            result = cooling_pad_hid.write_static_color(255, 0, 0)
+
+        self.assertFalse(result["ok"])
+        self.assertIn("hidraw7", str(result["error"]))
+
     def test_watch_tick_defaults_to_actual_fan_reader(self) -> None:
         default = inspect.signature(cooling_pad_hid.run_pad_watch_tick).parameters[
             "fan_status_reader"

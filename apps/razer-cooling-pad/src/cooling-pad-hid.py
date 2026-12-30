@@ -578,7 +578,7 @@ def _read_actual_fan_status_once(device_info: dict[str, object]) -> dict[str, ob
     try:
         hidraw_name = get_control_hidraw_name(device_info)
         fd = open_device(hidraw_name)
-    except (PermissionError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         return {
             "fanStatusKnown": False,
             "fanReadError": str(exc),
@@ -612,8 +612,10 @@ def read_actual_fan_status(info: dict[str, object] | None = None) -> dict[str, o
     Unlike the hidapi feature-report readback (which echoes the last curve
     written), this control GET returns 0 when the pad's fan button is off,
     even though a curve is stored. Each fan-curve write briefly resets the
-    fan HID interface (the hidraw node is recreated), so opens/reads that
-    land in that window fail transiently and are retried a few times.
+    fan HID interface (the hidraw node is recreated, sometimes under a new
+    number), so opens/reads that land in that window fail transiently --
+    PermissionError or FileNotFoundError from the vanishing node -- and are
+    retried a few times instead of crashing the caller.
     """
     device_info = info if info is not None else find_cooling_pad_device()
     if not device_info.get("present"):
@@ -1424,7 +1426,14 @@ def run_fan_keepalive() -> int:
             if not should_continue:
                 break
 
-            run_pad_watch_tick(watch_state, device_info)
+            # The watcher must never kill the daemon: a transient hidraw
+            # rebind (each fan-curve write recreates the node) can fail a
+            # read/write mid-tick, and a crashed daemon re-applies the red
+            # off-profile on every systemd restart (red/green blinking).
+            try:
+                run_pad_watch_tick(watch_state, device_info)
+            except (OSError, RazerProtocolError, ValueError) as exc:
+                _watch_log(f"watch tick failed, will retry next poll: {exc}")
 
             time.sleep(FAN_KEEPALIVE_INTERVAL_MS / 1000.0)
     finally:
@@ -1916,7 +1925,7 @@ def write_static_color(red: int, green: int, blue: int) -> dict[str, object]:
     try:
         hidraw_name = get_control_hidraw_name(info)
         fd = open_device(hidraw_name)
-    except (PermissionError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         return {
             **info,
             "ok": False,
@@ -1967,7 +1976,7 @@ def write_brightness(percent: float) -> dict[str, object]:
     try:
         hidraw_name = get_control_hidraw_name(info)
         fd = open_device(hidraw_name)
-    except (PermissionError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         return {
             **info,
             "ok": False,
@@ -2007,7 +2016,7 @@ def write_lights_off() -> dict[str, object]:
     try:
         hidraw_name = get_control_hidraw_name(info)
         fd = open_device(hidraw_name)
-    except (PermissionError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         return {
             **info,
             "ok": False,
@@ -2048,7 +2057,7 @@ def soft_power_off() -> dict[str, object]:
     try:
         hidraw_name = get_control_hidraw_name(info)
         fd = open_device(hidraw_name)
-    except (PermissionError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         return {
             **info,
             "ok": False,
@@ -2092,7 +2101,7 @@ def read_status() -> dict[str, object]:
     try:
         hidraw_name = get_control_hidraw_name(info)
         fd = open_device(hidraw_name)
-    except (PermissionError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         return {
             **info,
             "ok": False,

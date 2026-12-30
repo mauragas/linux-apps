@@ -121,7 +121,7 @@ Cooling-mode records (`0x10`/`0x90`) are per-owner preset storage: owner `0` is 
 
 ### Quirks observed
 
-- Each fan-curve write briefly resets the fan HID interface: the kernel logs a hidraw rebind roughly once per keepalive interval (~750ms) in both power states, and reads issued immediately after a write can transiently fail with `Permission denied` while the node is recreated. `read_actual_fan_status()` therefore retries opens/reads a few times; a failed read is reported as unknown rather than off, so it cannot cause false alerts.
+- Each fan-curve write briefly resets the fan HID interface: the kernel logs a hidraw rebind roughly once per keepalive interval (~750ms) in both power states, and reads issued immediately after a write can transiently fail with `Permission denied` or `FileNotFoundError` (`/dev/hidrawN` momentarily absent, sometimes recreated under a different number) while the node is recreated. `read_actual_fan_status()` therefore retries opens/reads a few times; a failed read is reported as unknown rather than off, so it cannot cause false alerts. All hidraw open sites treat any `OSError` this way and the daemon loop logs and retries a failed watch tick instead of exiting — an uncaught `FileNotFoundError` here previously killed the daemon, and each `systemd` restart re-applied the red off-profile before the watcher switched back to green, making the pad blink red/green.
 - The `status` command can occasionally interleave a stale lighting/firmware response into its fan readback (report code `129`); `probe` and `thermal-status` reads are not affected.
 
 ### Sources

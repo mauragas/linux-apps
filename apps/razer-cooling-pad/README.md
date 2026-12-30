@@ -32,11 +32,14 @@ backends:
   `shutdown` actions, with backend errors surfaced in the window.
 - **One-shot controls**: fan %, brightness % and a static color picker,
   sent as single `set-fan-percent` / `set-brightness-percent` /
-  `set-static-color` commands. **While the daemon runs it owns the fan
-  percent (20%/30%) and the LED color (red off / green on)** — see
-  "Thermal fan boost" — so these are normalized back within a poll; they
-  stick only with the service stopped. The GUI has no config file and does
-  not edit the daemon's tunables.
+  `set-static-color` commands. **While the daemon runs manual fan % and
+  manual static color stick as overrides** (see "Thermal fan boost" and
+  "Off / overheating alerts"): the daemon applies the manual fan %
+  instead of the default 20% (sustained heat still raises it to at
+  least the 30% boost) and drives the manual color instead of the
+  red-off/green-on state colors, until the service restarts, a profile
+  is applied, or shutdown stops the daemon. The GUI has no config file
+  and does not edit the daemon's tunables.
 
 Dependencies: `python3` with PyGObject GTK 4 + libadwaita bindings
 (on Debian/Ubuntu: `python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`; the installer
@@ -63,7 +66,7 @@ The profile daemon also watches whether the pad is actually cooling:
 - After boot/login, and again on every later on→off transition, there is a **20s grace period**. If the pad is on by then, no notification is sent. If it is still off, exactly **one** notification is sent, including a snapshot of current temperatures when sensors are readable. That initial notification is persistent (it stays until dismissed), since at boot you may not be at the screen when it first appears; if the desktop notification service is not up yet when the daemon first tries, the send is retried every poll until it gets through.
 - While the pad stays off, temperatures are polled every 5s. When any component reaches its threshold, a critical notification listing the offending temperatures is sent and repeated at most every **60s**, replacing the previous notification instead of stacking new ones.
 - Turning the pad back on stops the alerts silently (no confirmation notification) and resets the episode, so the next off period gets a fresh grace period and initial notification.
-- The LED color mirrors the cooling state whenever the pad is present: **red while the fan is off, bright green `(0, 255, 0)` while it is running**, updated within one poll of a transition (only on change; write failures are logged and retried next poll). This overrides the static color from `apply` while the daemon runs — if you recolor the pad manually, the watcher will change it back to the state color.
+- The LED color mirrors the cooling state whenever the pad is present: **red while the fan is off, bright green `(0, 255, 0)` while it is running**, updated within one poll of a transition (only on change; write failures are logged and retried next poll). This overrides the static color from `apply` while the daemon runs. A manual `set-static-color` instead records a `manualColor` override in the keepalive state file that sticks (the watcher and reconnect rewrites drive it instead of red/green) until the daemon/profile restarts (service restart, login, or an `apply`) or shutdown clears the state; use **Apply default profile** to return to red/green state colors. The device identity used for reconnect color rewrites is the stable USB device path (from the hidraw candidates), not the hidraw name, which flaps on every fan-write rebind — keying on the hidraw name previously made the keepalive rewrite red and the watcher green on every rename (red/green switching); absent-device identity resets are likewise debounced over several polls.
 
 | Component | Threshold |
 | --- | --- |
@@ -82,7 +85,7 @@ The daemon runs the fan at **20%** by default and raises it to **30%** under sus
 - Boost when any component stays at/above its boost threshold — CPU 75°C, GPU 75°C, SSD 65°C — for **120s** of consecutive polls.
 - Return to 20% after temperatures stay below those thresholds for **120s**.
 - The default is restored whenever the daemon starts (boot/login/reconnect) and whenever the pad disappears: boost state and sustained-heat windows reset, so a boost is never carried over from a previous session or unplug.
-- While the daemon runs it owns the fan percent (the keepalive applies the current desired percent and the actual fan value is read back every poll): a manual `set-fan-percent` is normalized back to 20%/30% by the next poll. If no temperature sensors are readable, the fan simply stays at 20%.
+- While the daemon runs the keepalive applies the current desired percent and the actual fan value is read back every poll. A manual `set-fan-percent` records a `manualPercent` override in the keepalive state file and **sticks**: the desired percent is the manual value (including below 20% or 0%), except that sustained heat (boost triggered) still raises it to at least `30%`. The override survives replugs but is cleared when the daemon/profile starts (service restart, login, or an `apply`) and when shutdown stops the daemon. Manual `0%` stops the fan on purpose: the LED goes red but no off/overheating notifications are raised for it (thermal boost can still start the fan under sustained heat). A percent-only out-of-band state write without `manualPercent` is still normalized back to 20%/30% by the next poll. If no temperature sensors are readable, the fan simply stays at the manual percent or 20%.
 
 ## Protocol findings: the physical fan gear gate
 
@@ -121,7 +124,7 @@ Cooling-mode records (`0x10`/`0x90`) are per-owner preset storage: owner `0` is 
 
 ### Quirks observed
 
-- Each fan-curve write briefly resets the fan HID interface: the kernel logs a hidraw rebind roughly once per keepalive interval (~750ms) in both power states, and reads issued immediately after a write can transiently fail with `Permission denied` or `FileNotFoundError` (`/dev/hidrawN` momentarily absent, sometimes recreated under a different number) while the node is recreated. `read_actual_fan_status()` therefore retries opens/reads a few times; a failed read is reported as unknown rather than off, so it cannot cause false alerts. All hidraw open sites treat any `OSError` this way and the daemon loop logs and retries a failed watch tick instead of exiting — an uncaught `FileNotFoundError` here previously killed the daemon, and each `systemd` restart re-applied the red off-profile before the watcher switched back to green, making the pad blink red/green. A transient fan-write failure (common during a manual speed change, when one-shot/GUI helpers contend for the device) likewise must not reset the keepalive color identity: doing so rewrote the red state-file color while the watcher's applied-color cache still held green for the unchanged device, so green was never re-asserted and the pad stayed red; the keepalive now preserves its identity across fan-write failures and invalidates the watcher cache whenever it does rewrite a color. For the same reason `set-fan-percent 0` while the daemon runs no longer stops the keepalive pid (that pid is the systemd main process and its clean exit would never be restarted) — the off report is sent once and the daemon normalizes the fan percent back as usual.
+- Each fan-curve write briefly resets the fan HID interface: the kernel logs a hidraw rebind roughly once per keepalive interval (~750ms) in both power states, and reads issued immediately after a write can transiently fail with `Permission denied` or `FileNotFoundError` (`/dev/hidrawN` momentarily absent, sometimes recreated under a different number) while the node is recreated. `read_actual_fan_status()` therefore retries opens/reads a few times; a failed read is reported as unknown rather than off, so it cannot cause false alerts. All hidraw open sites treat any `OSError` this way and the daemon loop logs and retries a failed watch tick instead of exiting — an uncaught `FileNotFoundError` here previously killed the daemon, and each `systemd` restart re-applied the red off-profile before the watcher switched back to green, making the pad blink red/green. A transient fan-write failure (common during a manual speed change, when one-shot/GUI helpers contend for the device) likewise must not reset the keepalive color identity: doing so rewrote the red state-file color while the watcher's applied-color cache still held green for the unchanged device, so green was never re-asserted and the pad stayed red; the keepalive now preserves its identity across fan-write failures and invalidates the watcher cache whenever it does rewrite a color. For the same reason `set-fan-percent 0` while the daemon runs no longer stops the keepalive pid (that pid is the systemd main process and its clean exit would never be restarted) — it records a manual `0%` override (see "Thermal fan boost") and sends the off report once; the keepalive loop holds at 0% instead of exiting.
 - The `status` command can occasionally interleave a stale lighting/firmware response into its fan readback (report code `129`); `probe` and `thermal-status` reads are not affected.
 
 ### Sources

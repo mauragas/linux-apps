@@ -179,6 +179,15 @@ class FormattingTests(unittest.TestCase):
         self.assertEqual(
             gui.current_color(fan_on, {"padOff": True}), (255, 0, 0)
         )
+        # A manual color override wins over the red/green state colors.
+        fan_manual_color = {
+            **fan_on,
+            "manualColor": {"red": 0, "green": 0, "blue": 255},
+        }
+        self.assertEqual(gui.current_color(fan_manual_color, thermal_on), (0, 0, 255))
+        self.assertEqual(
+            gui.current_color(fan_manual_color, {"padOff": True}), (0, 0, 255)
+        )
         # No daemon: last static color is not knowable (no readback).
         self.assertIsNone(
             gui.current_color({"keepaliveActive": False}, thermal_on)

@@ -574,6 +574,69 @@ class RunPadWatchTickTests(unittest.TestCase):
         self.assertEqual(percent_calls, [cooling_pad_hid.DEFAULT_FAN_PERCENT])
         self.assertEqual(state.fan_percent, cooling_pad_hid.DEFAULT_FAN_PERCENT)
 
+    def test_tick_honors_manual_percent_override(self) -> None:
+        for manual in (50, 10):
+            state = cooling_pad_hid.PadWatchState()
+            percent_calls: list[int] = []
+
+            cooling_pad_hid.run_pad_watch_tick(
+                state, {"present": True}, now=0.0,
+                fan_status_reader=lambda info: {"fanStatusKnown": True, "rpm": 1000},
+                readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
+                color_writer=lambda r, g, b: None,
+                percent_writer=percent_calls.append,
+                state_reader=lambda m=manual: {"percent": m, "manualPercent": m},
+            )
+
+            self.assertEqual(percent_calls, [])
+            self.assertEqual(state.fan_percent, manual)
+
+    def test_tick_honors_manual_color_override(self) -> None:
+        # A manual set-static-color sticks: watcher drives it whether
+        # the fan reads as running (green) or off (red).
+        for rpm in (1000, 0):
+            state = cooling_pad_hid.PadWatchState()
+            color_calls: list[tuple[int, int, int]] = []
+
+            cooling_pad_hid.run_pad_watch_tick(
+                state, {"present": True}, now=0.0,
+                fan_status_reader=lambda info, r=rpm: {"fanStatusKnown": True, "rpm": r},
+                readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
+                color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+                percent_writer=lambda percent: None,
+                state_reader=lambda: {
+                    "percent": 20,
+                    "manualColor": {"red": 0, "green": 0, "blue": 255},
+                },
+            )
+
+            self.assertEqual(color_calls, [(0, 0, 255)])
+            self.assertEqual(state.applied_color, (0, 0, 255))
+
+    def test_tick_manual_zero_holds_without_off_notifications(self) -> None:
+        state = cooling_pad_hid.PadWatchState()
+        percent_calls: list[int] = []
+        color_calls: list[tuple[int, int, int]] = []
+        notifier = FakeNotifier()
+
+        def tick(now):
+            cooling_pad_hid.run_pad_watch_tick(
+                state, {"present": True}, now=now,
+                fan_status_reader=lambda info: {"fanStatusKnown": True, "rpm": 0},
+                readings_reader=lambda: LOW_READINGS, notifier=notifier,
+                color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+                percent_writer=percent_calls.append,
+                state_reader=lambda: {"percent": 0, "manualPercent": 0},
+            )
+
+        tick(0.0)
+        tick(30.0)  # past OFF_GRACE_SECONDS: a genuine off would notify
+
+        self.assertEqual(percent_calls, [])
+        self.assertEqual(state.fan_percent, 0)
+        self.assertEqual(notifier.calls, [])
+        self.assertEqual(color_calls, [cooling_pad_hid.PAD_OFF_RGB])
+
 
 HOT_BOOST_READINGS = [
     cooling_pad_hid.ThermalReading("cpu", "Tctl", 76.0),
@@ -701,6 +764,35 @@ class FanBoostTests(unittest.TestCase):
         self.assertFalse(state.boosted)
         self.assertIsNone(state.high_since)
         self.assertEqual(state.fan_percent, cooling_pad_hid.DEFAULT_FAN_PERCENT)
+
+    def test_tick_manual_percent_boost_floor(self) -> None:
+        # Manual override sticks, but sustained heat still raises the
+        # fan to the boost floor instead of honoring a low manual value.
+        state = cooling_pad_hid.PadWatchState()
+        percent_calls: list[int] = []
+        file_percent = [10]
+
+        def percent_writer(percent):
+            percent_calls.append(percent)
+            file_percent[0] = percent
+
+        def tick(now):
+            cooling_pad_hid.run_pad_watch_tick(
+                state, {"present": True}, now=now,
+                fan_status_reader=lambda info: {"fanStatusKnown": True, "rpm": 1000},
+                readings_reader=lambda: HOT_BOOST_READINGS, notifier=FakeNotifier(),
+                color_writer=lambda r, g, b: None,
+                percent_writer=percent_writer,
+                state_reader=lambda: {"percent": file_percent[0], "manualPercent": 10},
+            )
+
+        tick(0.0)
+        tick(60.0)
+        self.assertEqual(percent_calls, [])
+        self.assertEqual(state.fan_percent, 10)
+        tick(120.0)
+        self.assertEqual(percent_calls, [cooling_pad_hid.BOOST_FAN_PERCENT])
+        self.assertEqual(state.fan_percent, cooling_pad_hid.BOOST_FAN_PERCENT)
 
     def test_percent_write_failure_retries_next_tick(self) -> None:
         state = cooling_pad_hid.PadWatchState()

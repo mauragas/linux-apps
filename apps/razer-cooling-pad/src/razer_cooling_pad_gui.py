@@ -223,11 +223,23 @@ def current_color(fan_status: JsonDict, thermal_status: JsonDict) -> tuple[int, 
 
     The protocol has no static-color readback; while the keepalive daemon
     runs the watcher sets PAD_OFF_RGB when the pad is off and PAD_ON_RGB
-    while the fan runs, so that state is the current color. With no daemon
+    while the fan runs, so that state is the current color -- unless a
+    manual set-static-color override (reported as manualColor in
+    fan-status) is driving a custom color instead. With no daemon
     the last one-shot color is unknowable from here (None = leave picker).
     """
     if fan_status.get("keepaliveActive") is not True:
         return None
+    manual_color = fan_status.get("manualColor")
+    if isinstance(manual_color, dict):
+        try:
+            return (
+                clamp_byte(manual_color["red"]),
+                clamp_byte(manual_color["green"]),
+                clamp_byte(manual_color["blue"]),
+            )
+        except (KeyError, TypeError, ValueError):
+            pass
     if thermal_status.get("padOff") is True:
         return PAD_OFF_RGB
     if thermal_status.get("padOff") is False:

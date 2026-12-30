@@ -24,7 +24,7 @@ class CoolingPadHidTests(unittest.TestCase):
             exit_code = cooling_pad_hid.run_profile_daemon(15, 255, 0, 0)
 
         self.assertEqual(exit_code, 0)
-        write_keepalive_state.assert_called_once_with(15, color=(255, 0, 0))
+        write_keepalive_state.assert_called_once_with(15, color=(255, 0, 0), manual_percent=None, manual_color=None)
         run_fan_keepalive.assert_called_once_with()
 
     def test_send_razer_report_retries_busy_response_once(self) -> None:
@@ -141,6 +141,7 @@ class CoolingPadHidTests(unittest.TestCase):
         }
         with mock.patch.object(cooling_pad_hid, "find_cooling_pad_device", return_value=info), \
              mock.patch.object(cooling_pad_hid, "read_keepalive_pid", return_value=4242), \
+             mock.patch.object(cooling_pad_hid, "write_keepalive_state") as write_state, \
              mock.patch.object(cooling_pad_hid, "stop_fan_keepalive") as stop_keepalive, \
              mock.patch.object(cooling_pad_hid, "send_fan_report_once") as send_report, \
              mock.patch.object(cooling_pad_hid, "read_settled_direct_fan_status", return_value=settled), \
@@ -148,8 +149,147 @@ class CoolingPadHidTests(unittest.TestCase):
             result = cooling_pad_hid.write_percent(0)
 
         stop_keepalive.assert_not_called()
+        write_state.assert_called_once_with(0, manual_percent=0)
         send_report.assert_called_once()
         self.assertTrue(result["ok"])
+
+    def test_write_percent_positive_records_manual_override(self) -> None:
+        info = {"present": True, "fanWritable": True}
+        with mock.patch.object(cooling_pad_hid, "find_cooling_pad_device", return_value=info), \
+             mock.patch.object(cooling_pad_hid, "ensure_fan_keepalive_running", return_value={"keepaliveStarted": False, "keepalivePid": 4242}) as ensure_running, \
+             mock.patch.object(cooling_pad_hid, "verify_keepalive_fan_write_result", return_value={"ok": True}) as verify:
+            result = cooling_pad_hid.write_percent(50)
+
+        ensure_running.assert_called_once_with(50, manual_percent=50)
+        verify.assert_called_once()
+        self.assertTrue(result["ok"])
+
+    def test_keepalive_iteration_holds_at_zero_percent(self) -> None:
+        # Manual 0% must hold (continue) rather than exit the daemon loop.
+        device = {"present": True, "hidrawPath": "/dev/hidraw7"}
+        with mock.patch.object(cooling_pad_hid, "find_cooling_pad_device", return_value=device), \
+             mock.patch.object(cooling_pad_hid, "send_fan_report_once") as send_report:
+            should_continue, identity, info, color_written = (
+                cooling_pad_hid.run_keepalive_iteration(
+                    {"percent": 0}, "/dev/bus/usb/005/014"
+                )
+            )
+
+        self.assertTrue(should_continue)
+        self.assertEqual(identity, "/dev/bus/usb/005/014")
+        self.assertIs(info, device)
+        self.assertFalse(color_written)
+        send_report.assert_not_called()
+
+    def test_device_identity_uses_stable_usb_path_from_candidates(self) -> None:
+        # Regression (red/green switching): hidraw names flap on every
+        # fan-write rebind, but the USB device path in candidates is
+        # stable, so identity must not change across renames.
+        info7 = {
+            "hidrawName": "hidraw7",
+            "hidrawPath": "/dev/hidraw7",
+            "candidates": [
+                {"hidrawName": "hidraw7", "usbDevicePath": "/dev/bus/usb/005/014"},
+                {"hidrawName": "hidraw8", "usbDevicePath": "/dev/bus/usb/005/014"},
+            ],
+        }
+        info11 = {
+            "hidrawName": "hidraw11",
+            "hidrawPath": "/dev/hidraw11",
+            "candidates": [
+                {"hidrawName": "hidraw11", "usbDevicePath": "/dev/bus/usb/005/014"},
+            ],
+        }
+
+        identity7 = cooling_pad_hid.get_keepalive_device_identity(info7)
+        identity11 = cooling_pad_hid.get_keepalive_device_identity(info11)
+
+        self.assertEqual(identity7, "/dev/bus/usb/005/014")
+        self.assertEqual(identity11, identity7)
+        # An explicit top-level usbDevicePath still wins.
+        self.assertEqual(
+            cooling_pad_hid.get_keepalive_device_identity(
+                {**info7, "usbDevicePath": "/dev/bus/usb/005/015"}
+            ),
+            "/dev/bus/usb/005/015",
+        )
+
+    def test_keepalive_iteration_refresh_uses_manual_color(self) -> None:
+        state = {
+            "percent": 20,
+            "color": {"red": 255, "green": 0, "blue": 0},
+            "manualColor": {"red": 0, "green": 0, "blue": 255},
+        }
+        device = {"present": True, "hidrawPath": "/dev/hidraw7"}
+        with mock.patch.object(cooling_pad_hid, "find_cooling_pad_device", return_value=device), \
+             mock.patch.object(cooling_pad_hid, "write_static_color", return_value={"ok": True}) as write_color, \
+             mock.patch.object(cooling_pad_hid, "send_fan_report_once", return_value=91):
+            _continue, _identity, _info, color_written = (
+                cooling_pad_hid.run_keepalive_iteration(state, None)
+            )
+
+        write_color.assert_called_once_with(0, 0, 255)
+        self.assertTrue(color_written)
+
+    def test_run_fan_keepalive_absent_blip_does_not_rewrite_color(self) -> None:
+        # A single absent enumeration during a hidraw rebind must not
+        # reset the device identity (which would rewrite red next poll).
+        state = {"percent": 15, "color": {"red": 255, "green": 0, "blue": 0}}
+        device = {"present": True, "hidrawPath": "/dev/hidraw7"}
+        with mock.patch.object(cooling_pad_hid, "read_keepalive_state", side_effect=[state, state, state, None]), \
+             mock.patch.object(cooling_pad_hid, "write_keepalive_pid"), \
+             mock.patch.object(cooling_pad_hid, "remove_file"), \
+             mock.patch.object(cooling_pad_hid, "time") as time_module, \
+             mock.patch.object(cooling_pad_hid, "find_cooling_pad_device", side_effect=[device, {"present": False}, device]), \
+             mock.patch.object(cooling_pad_hid, "write_static_color", return_value={"ok": True}) as write_static_color, \
+             mock.patch.object(cooling_pad_hid, "send_fan_report_once", side_effect=[91, 91]), \
+             mock.patch.object(cooling_pad_hid, "run_pad_watch_tick"), \
+             mock.patch.object(cooling_pad_hid, "release_keepalive_control"):
+            time_module.sleep.return_value = None
+
+            exit_code = cooling_pad_hid.run_fan_keepalive()
+
+        self.assertEqual(exit_code, 0)
+        write_static_color.assert_called_once_with(255, 0, 0)
+
+    def test_write_keepalive_state_manual_percent_preserve_set_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": temp_dir}, clear=False):
+                cooling_pad_hid.write_keepalive_state(50, manual_percent=50)
+                state = cooling_pad_hid.read_keepalive_state()
+                self.assertEqual(state["manualPercent"], 50)
+
+                # Tick percent writes preserve the override.
+                cooling_pad_hid.write_keepalive_state(30)
+                state = cooling_pad_hid.read_keepalive_state()
+                self.assertEqual(state["percent"], 30)
+                self.assertEqual(state["manualPercent"], 50)
+
+                # Daemon/profile start clears it.
+                cooling_pad_hid.write_keepalive_state(20, manual_percent=None)
+                state = cooling_pad_hid.read_keepalive_state()
+                self.assertNotIn("manualPercent", state)
+
+    def test_write_keepalive_state_manual_color_preserve_set_clear(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": temp_dir}, clear=False):
+                cooling_pad_hid.write_keepalive_state(20, manual_color=(0, 0, 255))
+                state = cooling_pad_hid.read_keepalive_state()
+                self.assertEqual(
+                    state["manualColor"], {"red": 0, "green": 0, "blue": 255}
+                )
+
+                # Percent writes preserve the manual color override.
+                cooling_pad_hid.write_keepalive_state(30)
+                state = cooling_pad_hid.read_keepalive_state()
+                self.assertEqual(
+                    state["manualColor"], {"red": 0, "green": 0, "blue": 255}
+                )
+
+                # Daemon/profile start clears it.
+                cooling_pad_hid.write_keepalive_state(20, manual_color=None)
+                state = cooling_pad_hid.read_keepalive_state()
+                self.assertNotIn("manualColor", state)
 
 
 if __name__ == "__main__":

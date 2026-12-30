@@ -30,6 +30,7 @@ linux-apps/
 | Nautilus Open in VS Code | “Open in VS Code” right-click menu entries in GNOME Files — Nautilus Python extension-only entry (no standalone app) | [`apps/nautilus-open-vscode`](apps/nautilus-open-vscode/) |
 | Mouse Control | Configure a Logitech mouse (MX Master 3S) from scratch — stdlib Python daemon (direct HID++/hidraw + evdev/uinput) plus a GTK4 settings UI with a drawn mouse map; boot-safe virtual devices, live config reload | [`apps/mouse-control`](apps/mouse-control/) |
 | Razer Cooling Pad | Headless daemon + GTK4 control GUI for the Razer Laptop Cooling Pad (`1532:0f43`): 20% fan (30% thermal boost), red/green state lighting, off/overheating alerts | [`apps/razer-cooling-pad`](apps/razer-cooling-pad/) |
+| Razer Keyboard RGB Control | Daemon + GTK4 app for Razer BlackWidow V3 Tenkeyless RGB via OpenRazer: static/custom colors, effects, brightness slider, per-key programmer-mode editor; saved lighting restored on reconnect/boot | [`apps/razer-keyboard-rgb-control`](apps/razer-keyboard-rgb-control/) |
 
 ## Adding a new app
 

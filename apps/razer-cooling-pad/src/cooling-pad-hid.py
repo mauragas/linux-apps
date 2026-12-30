@@ -1314,42 +1314,58 @@ def refresh_keepalive_color(
     info: dict[str, object],
     color: tuple[int, int, int] | None,
     last_device_identity: str | None,
-) -> str | None:
+) -> tuple[str | None, bool]:
+    """Return (identity, wrote_color) for this iteration.
+
+    wrote_color tells the caller the keepalive just overwrote the LED
+    color (with the state-file color), so the watcher's applied-color
+    cache must be invalidated or it will skip re-asserting the correct
+    on/off color and the pad stays on the keepalive color (red).
+    """
     current_device_identity = get_keepalive_device_identity(info)
     if color is None:
-        return current_device_identity
+        return current_device_identity, False
 
     if current_device_identity == last_device_identity:
-        return last_device_identity
+        return last_device_identity, False
 
     color_result = write_static_color(*color)
     if color_result.get("ok") is True:
-        return current_device_identity
+        return current_device_identity, True
 
-    return None
+    return None, False
 
 
 def run_keepalive_iteration(
     state: dict[str, object],
     last_device_identity: str | None,
-) -> tuple[bool, str | None, dict[str, object]]:
+) -> tuple[bool, str | None, dict[str, object], bool]:
     percent = clamp_percent(state.get("percent", 0))
     if percent <= 0:
-        return False, last_device_identity, {}
+        return False, last_device_identity, {}, False
 
     info = find_cooling_pad_device()
     if info.get("present") is not True:
-        return True, None, info
+        return True, None, info, False
 
     color = read_keepalive_color(state)
-    next_device_identity = refresh_keepalive_color(info, color, last_device_identity)
+    next_device_identity, color_written = refresh_keepalive_color(
+        info, color, last_device_identity
+    )
     _normalized_percent, _target_rpm, report = build_fan_write_request(percent)
     try:
         send_fan_report_once(report)
     except (OSError, RuntimeError):
-        return True, None, info
+        # Preserve the identity (including a color just written above):
+        # resetting it to None makes the next iteration rewrite the
+        # state-file color (red), and the watcher -- whose applied-color
+        # cache still holds green for the unchanged device identity --
+        # would never rewrite green, leaving the pad stuck on red after
+        # a transient fan-write failure (e.g. during a manual speed
+        # change, when one-shot/GUI helpers contend for the device).
+        return True, next_device_identity, info, color_written
 
-    return True, next_device_identity, info
+    return True, next_device_identity, info, color_written
 
 
 def wait_for_direct_fan_status(
@@ -1419,12 +1435,28 @@ def run_fan_keepalive() -> int:
                 break
 
             last_state = state
-            should_continue, last_device_identity, device_info = run_keepalive_iteration(
-                state,
-                last_device_identity,
-            )
+            try:
+                (
+                    should_continue,
+                    last_device_identity,
+                    device_info,
+                    color_written,
+                ) = run_keepalive_iteration(
+                    state,
+                    last_device_identity,
+                )
+            except (OSError, RuntimeError, RazerProtocolError, ValueError) as exc:
+                _watch_log(f"keepalive iteration failed, will retry: {exc}")
+                time.sleep(FAN_KEEPALIVE_INTERVAL_MS / 1000.0)
+                continue
             if not should_continue:
                 break
+
+            if color_written:
+                # The keepalive just overwrote the LED color; make the
+                # watcher re-assert the on/off color on this tick instead
+                # of trusting its applied-color cache.
+                watch_state.applied_color = None
 
             # The watcher must never kill the daemon: a transient hidraw
             # rebind (each fan-curve write recreates the node) can fail a
@@ -2153,7 +2185,16 @@ def write_percent(percent: float) -> dict[str, object]:
         normalized_percent, target_rpm, report = build_fan_write_request(percent)
 
         if normalized_percent <= 0:
-            stop_fan_keepalive()
+            if read_keepalive_pid() is None:
+                stop_fan_keepalive()
+            # While a keepalive daemon is running it owns the fan percent
+            # (a manual value is normalized back by its watch tick), and
+            # the keepalive pid may be the systemd service main process:
+            # SIGTERM-ing it via stop_fan_keepalive() exits the service
+            # cleanly, which Restart=on-failure never revives -- the
+            # watcher (and its green on-color) would be gone for good.
+            # So just send the off report once and let the daemon's
+            # keepalive/normalization take it from there.
             send_fan_report_once(report)
             return verify_fan_write_result(info, normalized_percent, target_rpm, report)
 

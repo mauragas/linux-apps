@@ -89,6 +89,68 @@ class CoolingPadHidTests(unittest.TestCase):
         self.assertEqual(exit_code, 0)
         write_static_color.assert_called_once_with(255, 0, 0)
 
+    def test_run_fan_keepalive_send_failure_does_not_rewrite_red(self) -> None:
+        # Regression (stuck red after a speed change): when a fan-curve
+        # write transiently fails (device contention during a manual
+        # speed change), the keepalive must not drop the device identity.
+        # Dropping it made the next iteration rewrite the state-file red
+        # while the watcher's applied-color cache still held green for
+        # the unchanged identity, so green was never re-asserted.
+        state = {"percent": 15, "color": {"red": 255, "green": 0, "blue": 0}}
+        device = {
+            "present": True,
+            "hidrawPath": "/dev/hidraw7",
+            "usbDevicePath": "/dev/bus/usb/005/014",
+        }
+        applied_seen: list[object] = []
+
+        def fake_tick(watch_state, _info) -> None:
+            applied_seen.append(watch_state.applied_color)
+            watch_state.applied_color = (0, 255, 0)
+
+        with mock.patch.object(cooling_pad_hid, "read_keepalive_state", side_effect=[state, state, state, None]), \
+             mock.patch.object(cooling_pad_hid, "write_keepalive_pid"), \
+             mock.patch.object(cooling_pad_hid, "remove_file"), \
+             mock.patch.object(cooling_pad_hid, "time") as time_module, \
+             mock.patch.object(cooling_pad_hid, "find_cooling_pad_device", return_value=device), \
+             mock.patch.object(cooling_pad_hid, "write_static_color", return_value={"ok": True}) as write_static_color, \
+             mock.patch.object(cooling_pad_hid, "send_fan_report_once", side_effect=[91, OSError("busy"), 91]), \
+             mock.patch.object(cooling_pad_hid, "run_pad_watch_tick", side_effect=fake_tick), \
+             mock.patch.object(cooling_pad_hid, "release_keepalive_control"):
+            time_module.sleep.return_value = None
+
+            exit_code = cooling_pad_hid.run_fan_keepalive()
+
+        self.assertEqual(exit_code, 0)
+        write_static_color.assert_called_once_with(255, 0, 0)
+        self.assertEqual(applied_seen, [None, (0, 255, 0), (0, 255, 0)])
+
+    def test_write_percent_zero_does_not_stop_running_keepalive(self) -> None:
+        # Regression: set-fan-percent 0 used to SIGTERM the keepalive pid,
+        # which is the systemd service main process; a clean exit is never
+        # restarted (Restart=on-failure), permanently losing the watcher.
+        info = {"present": True, "fanWritable": True}
+        settled = {
+            "fanStatusKnown": True,
+            "rpm": 0,
+            "percent": 0,
+            "reportCode": 16,
+            "rawRpmValue": 0,
+            "subVersion": 1,
+            "curveId": 5,
+        }
+        with mock.patch.object(cooling_pad_hid, "find_cooling_pad_device", return_value=info), \
+             mock.patch.object(cooling_pad_hid, "read_keepalive_pid", return_value=4242), \
+             mock.patch.object(cooling_pad_hid, "stop_fan_keepalive") as stop_keepalive, \
+             mock.patch.object(cooling_pad_hid, "send_fan_report_once") as send_report, \
+             mock.patch.object(cooling_pad_hid, "read_settled_direct_fan_status", return_value=settled), \
+             mock.patch.object(cooling_pad_hid.time, "sleep"):
+            result = cooling_pad_hid.write_percent(0)
+
+        stop_keepalive.assert_not_called()
+        send_report.assert_called_once()
+        self.assertTrue(result["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

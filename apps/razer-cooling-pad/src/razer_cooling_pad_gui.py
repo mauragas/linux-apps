@@ -10,10 +10,12 @@ Thin GUI over the existing CLI backends that live next to this file
   ``set-static-color`` commands
 
 There is no config file and no setting of the daemon's own tunables here.
-While the profile daemon runs it owns the fan percent (20%, or 30% under
-sustained heat) and the LED color (red while the fan is off, bright green
-while running), so the one-shot controls below take effect only with the
-service stopped; with it running they are normalized back within a poll.
+While the profile daemon runs, manual fan % and manual static color stick
+as overrides (thermal boost still floors the fan at 30% under sustained
+heat); with no override the daemon drives 20%/30% and the red-off /
+green-on LED state colors. Backend calls can take seconds (device
+retries/contention), so they run on worker threads and never block the
+GTK main loop.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import threading
 from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -56,8 +59,24 @@ PAD_ON_RGB = (0, 255, 0)
 AUTO_REFRESH_SECONDS = 5
 
 
+# Backend calls normally finish in well under a second, but device
+# retries under contention can stretch individual commands to several
+# seconds. Bound them so a wedged helper cannot hang a worker thread
+# (and, historically, the whole UI) forever.
+BACKEND_TIMEOUT_SECONDS = 30
+
+
 def default_runner(argv: Sequence[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(argv, capture_output=True, text=True, check=False)
+    try:
+        return subprocess.run(
+            argv, capture_output=True, text=True, check=False,
+            timeout=BACKEND_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(
+            argv, 124, stdout="",
+            stderr=f"Command timed out after {BACKEND_TIMEOUT_SECONDS}s.",
+        )
 
 
 def parse_result(
@@ -188,6 +207,23 @@ class CoolingPadClient:
             clamp_byte(green),
             clamp_byte(blue),
         )
+
+
+def _safe_payload(work: Callable[[], JsonDict]) -> JsonDict:
+    try:
+        return work()
+    except Exception as exc:  # noqa: BLE001 - surface as a backend error payload
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def fetch_status(client: CoolingPadClient) -> dict[str, JsonDict]:
+    """All read-only backend payloads for one refresh (worker-thread safe)."""
+    return {
+        "probe": _safe_payload(client.probe),
+        "fan": _safe_payload(client.fan_status),
+        "thermal": _safe_payload(client.thermal_status),
+        "status": _safe_payload(client.status),
+    }
 
 
 def _yes_no(value: object) -> str:
@@ -638,11 +674,29 @@ def build_window(client: CoolingPadClient) -> object:
         finally:
             updating["active"] = False
 
-    def refresh(_button: Gtk.Button | None = None) -> None:
-        probe = client.probe()
-        fan = client.fan_status()
-        thermal = client.thermal_status()
-        status = client.status()
+    # Backend subprocesses can take seconds (helper verify loops and
+    # hidraw retries under contention with the daemon). Never run them
+    # on the GTK main thread: clicking Apply used to freeze the window
+    # for the whole action + refresh sequence. Workers only fetch data;
+    # every widget mutation happens in GLib idle callbacks below.
+    in_flight = {"refresh": False, "action": False}
+    action_buttons: list[Gtk.Button] = []
+
+    def run_async(work: Callable[[], object], done: Callable[[object], object]) -> None:
+        def _worker() -> None:
+            try:
+                result = work()
+            except Exception as exc:  # noqa: BLE001 - delivered as an error payload
+                result = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+            GLib.idle_add(done, result)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def apply_status(payloads: JsonDict) -> None:
+        probe = payloads.get("probe") or {}
+        fan = payloads.get("fan") or {}
+        thermal = payloads.get("thermal") or {}
+        status = payloads.get("status") or {}
         first_error = (
             error_message(probe)
             or (
@@ -680,13 +734,54 @@ def build_window(client: CoolingPadClient) -> object:
             finally:
                 updating["active"] = False
 
+    def refresh(_button: Gtk.Button | None = None) -> None:
+        # Coalesce overlapping polls (auto-refresh every 5s, the Refresh
+        # button, and the refresh chained after an action): at most one
+        # fetch, and never while an action is using the device.
+        if in_flight["refresh"] or in_flight["action"]:
+            return
+        in_flight["refresh"] = True
+
+        def _done(payloads: object) -> bool:
+            in_flight["refresh"] = False
+            if isinstance(payloads, dict):
+                apply_status(payloads)
+            return False
+
+        run_async(lambda: fetch_status(client), _done)
+
+    def run_action(
+        prefix: str,
+        work: Callable[[], JsonDict],
+        *,
+        clear_all_dirty: bool = False,
+    ) -> None:
+        if in_flight["action"]:
+            return
+        in_flight["action"] = True
+        result_label.set_text(f"{prefix}: working…")
+        for button in action_buttons:
+            button.set_sensitive(False)
+
+        def _done(payload: object) -> bool:
+            in_flight["action"] = False
+            for button in action_buttons:
+                button.set_sensitive(True)
+            if not isinstance(payload, dict):
+                payload = {"ok": False, "error": "Backend returned no result."}
+            show_result(prefix, payload)
+            if clear_all_dirty:
+                for key in dirty:
+                    dirty[key] = False
+            refresh()
+            return False
+
+        run_async(work, _done)
+
     refresh_button.connect("clicked", refresh)
 
     def run_profile_action(prefix: str, action: Callable[[], JsonDict]) -> None:
-        show_result(prefix, action())
-        for key in dirty:
-            dirty[key] = False
-        refresh()
+        run_action(prefix, action, clear_all_dirty=True)
 
     actions = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
     apply_button = Gtk.Button(label="Apply default profile")
@@ -699,6 +794,7 @@ def build_window(client: CoolingPadClient) -> object:
         "clicked",
         lambda _b: run_profile_action("Shutdown", client.shutdown),
     )
+    action_buttons.extend([apply_button, shutdown_button])
     actions.append(apply_button)
     actions.append(shutdown_button)
     content.append(actions)
@@ -706,9 +802,10 @@ def build_window(client: CoolingPadClient) -> object:
     content.append(
         Gtk.Label(
             label=(
-                "While the daemon runs it overrides fan % (20 / 30) and "
-                "lighting color (red off, green on). One-shot controls "
-                "below stick only with the service stopped."
+                "Manual fan % and color stick as overrides while the "
+                "daemon runs (heat still floors the fan at 30%); without "
+                "them the daemon drives 20 / 30% and red-off / green-on. "
+                "Apply default profile restores the defaults."
             ),
             wrap=True,
         )
@@ -735,11 +832,12 @@ def build_window(client: CoolingPadClient) -> object:
 
         def apply_scale(_b: Gtk.Button) -> None:
             dirty[key] = False
-            show_result(label_text, action(int(scale.get_value())))
-            refresh()
+            value = int(scale.get_value())
+            run_action(label_text, lambda: action(value))
 
         button = Gtk.Button(label="Apply")
         button.connect("clicked", apply_scale)
+        action_buttons.append(button)
         row.append(button)
         return row, scale
 
@@ -764,16 +862,15 @@ def build_window(client: CoolingPadClient) -> object:
     def apply_color(_b: Gtk.Button) -> None:
         rgba = color_button.get_rgba()
         dirty["color"] = False
-        show_result(
+        red, green, blue = rgba.red * 255, rgba.green * 255, rgba.blue * 255
+        run_action(
             "Static color",
-            client.set_static_color(
-                rgba.red * 255, rgba.green * 255, rgba.blue * 255
-            ),
+            lambda: client.set_static_color(red, green, blue),
         )
-        refresh()
 
     color_apply = Gtk.Button(label="Apply")
     color_apply.connect("clicked", apply_color)
+    action_buttons.append(color_apply)
     color_row.append(color_apply)
     content.append(color_row)
 

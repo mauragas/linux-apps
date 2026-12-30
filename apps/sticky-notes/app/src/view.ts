@@ -39,6 +39,69 @@ function ensure_note_font_provider() {
 const link_views = new Set<WeakRef<AbstractStickyNote>>();
 let link_handler_registered = false;
 
+// Checkbox-list lines are plain Markdown task-list text in the note
+// content (`- [ ] milk` / `- [x] milk`), recognised by these patterns:
+// a checkbox item is `[indent]- [state]` followed by a space + text, or
+// bare at end of line. Bullet/numbered markers are replaced (not nested)
+// when a line is converted to a checkbox item.
+const CHECKBOX_LINE_RE = /^(\s*)- \[([ xX])\](?:\s(.*))?$/;
+const LIST_MARKER_RE = /^(\s*)(?:[-*+] |\d+\. )(.*)$/;
+
+// Width reserved at the start of a checkbox line in the writable
+// window: the overlay toggle icon (20px) plus a small gap before the
+// item text. Applied as a paragraph indent tag (see register_tags);
+// the window subtracts it again when positioning the icon.
+export const CHECKBOX_INDENT_PX = 26;
+
+interface CheckboxLine {
+  indent: string;
+  checked: boolean;
+  text: string;
+  // Chars from line start through `- [ ] ` (or through `]` when bare),
+  // i.e. indent + marker + the one separating space when present.
+  prefixLength: number;
+  hasTrailingSpace: boolean;
+}
+
+const parse_checkbox_line = (line: string): CheckboxLine | null => {
+  const match = CHECKBOX_LINE_RE.exec(line);
+  if (!match) return null;
+  return {
+    indent: match[1],
+    checked: match[2].toLowerCase() === "x",
+    text: match[3] ?? "",
+    prefixLength: match[1].length + 5 + (match[3] === undefined ? 0 : 1),
+    hasTrailingSpace: match[3] !== undefined,
+  };
+};
+
+interface ListMarkerLine {
+  indent: string;
+  text: string;
+  // Marker width after the indent, including its trailing space.
+  markerLength: number;
+}
+
+const parse_list_marker_line = (line: string): ListMarkerLine | null => {
+  const match = LIST_MARKER_RE.exec(line);
+  if (!match) return null;
+  return {
+    indent: match[1],
+    text: match[2],
+    markerLength: match[0].length - match[1].length - match[2].length,
+  };
+};
+
+// End-of-line iter for `iter`'s line. GtkTextIter.forward_to_line_end()
+// cannot be used: called on the `\n` char itself it jumps to the *next*
+// line's end, which silently expands conversions/selections one line
+// too far (and skips a line after a blank one when scanning).
+const line_end_iter = (iter: Gtk.TextIter) => {
+  const end = iter.copy();
+  while (!end.is_end() && end.get_char() !== "\n") end.forward_char();
+  return end;
+};
+
 interface AbstractStickyNoteSignals extends Gtk.TextView.SignalSignatures {
   "tag-toggle": (tag: string, active: boolean) => void;
   "selection-changed": () => void;
@@ -54,6 +117,25 @@ class AbstractStickyNote extends Gtk.TextView {
   italic_tag = Gtk.TextTag.new("italic");
   strikethrough_tag = Gtk.TextTag.new("strikethrough");
   link_tag = Gtk.TextTag.new("link");
+  // Derived, like link_tag: applied to the text of `- [x] …` items and
+  // recomputed from the buffer text; never persisted (see get_tags).
+  checkbox_checked_tag = Gtk.TextTag.new("checkbox-checked");
+  // Shrinks the `- [ ]` glyphs to (near) zero width in the writable
+  // window, where a real toggle-button widget is overlaid in their
+  // place (see Window). Zero font size — NOT the invisible tag:
+  // GtkTextBuffer.text excludes invisible-tagged text, which would drop
+  // the prefixes from the saved note content; and NOT transparent
+  // foreground (GtkTextView ignores its alpha). The one separating
+  // space after `]` deliberately keeps normal size (see
+  // update_checkbox_prefix_tags): it has no glyph to hide, adds only
+  // its width, and gives the cursor after an (empty) item full height
+  // — the cursor derives its height from the preceding char, and a
+  // zero-size char collapses it to a dash. Readonly previews never
+  // apply it and show the literal prefix.
+  checkbox_prefix_tag = Gtk.TextTag.new("checkbox-prefix");
+  // Paragraph indent giving the line room for the overlay toggle icon
+  // (see CHECKBOX_INDENT_PX); derived like the other checkbox tags.
+  checkbox_indent_tag = Gtk.TextTag.new("checkbox-indent");
 
   actions = [
     ["bold", this.bold_tag],
@@ -78,6 +160,7 @@ class AbstractStickyNote extends Gtk.TextView {
     this.clear_tags();
     this.buffer.text = note.content;
     this.init_tags(note.tags);
+    this.update_checkbox_checked_tags();
 
     this.update_link_tag_color();
     this.init_listeners();
@@ -178,6 +261,10 @@ class AbstractStickyNote extends Gtk.TextView {
     this.underline_tag.underline = Pango.Underline.SINGLE;
     this.italic_tag.style = Pango.Style.ITALIC;
     this.strikethrough_tag.strikethrough = true;
+    this.checkbox_checked_tag.strikethrough = true;
+    this.checkbox_prefix_tag.size = 1; // 1/1024 pt: effectively zero width
+    // GtkTextTag.indent is in pixels (not Pango units).
+    this.checkbox_indent_tag.indent = CHECKBOX_INDENT_PX;
 
     this.link_tag.underline = Pango.Underline.SINGLE;
 
@@ -208,6 +295,38 @@ class AbstractStickyNote extends Gtk.TextView {
     this.buffer.tag_table.add(this.italic_tag);
     this.buffer.tag_table.add(this.strikethrough_tag);
     this.buffer.tag_table.add(this.link_tag);
+    this.buffer.tag_table.add(this.checkbox_checked_tag);
+    this.buffer.tag_table.add(this.checkbox_prefix_tag);
+    this.buffer.tag_table.add(this.checkbox_indent_tag);
+  }
+
+  // Re-derive the checked-item strikethrough from `- [x] …` lines.
+  // The tag covers only the item text after the prefix, so the `[x]`
+  // itself is not struck. Safe to call after any text change.
+  update_checkbox_checked_tags() {
+    const buffer = this.buffer;
+    const all_start = buffer.get_start_iter();
+    const all_end = buffer.get_end_iter();
+    buffer.remove_tag(this.checkbox_checked_tag, all_start, all_end);
+
+    let iter = buffer.get_start_iter();
+    while (!iter.is_end()) {
+      const line_start = iter.copy();
+      const line_end = line_end_iter(line_start);
+
+      const parsed = parse_checkbox_line(
+        buffer.get_text(line_start, line_end, false),
+      );
+      if (parsed?.checked && parsed.text.length > 0) {
+        const text_start = buffer.get_iter_at_offset(
+          line_start.get_offset() + parsed.prefixLength,
+        );
+        buffer.apply_tag(this.checkbox_checked_tag, text_start, line_end);
+      }
+
+      iter = line_end;
+      if (!iter.is_end()) iter.forward_char();
+    }
   }
 
   init_tags(tags: Note["tags"]) {
@@ -274,8 +393,10 @@ class AbstractStickyNote extends Gtk.TextView {
 
   get_tags() {
     const tags: Note["tags"] = [];
-    // Formatting tags only: the link tag is derived from the text on load
-    // (update_links) and must not be persisted as a formatting tag.
+    // Formatting tags only: the link, checkbox-checked,
+    // checkbox-prefix and checkbox-indent tags are derived from the
+    // text (update_links / update_checkbox_checked_tags /
+    // update_checkbox_prefix_tags) and must not be persisted.
     const formatting = new Set(this.actions.map(([name]) => name));
 
     this.buffer.get_tag_table().foreach((tag) => {
@@ -358,6 +479,7 @@ export class ReadonlyStickyNote extends AbstractStickyNote {
       this.buffer.text = this.clip_content(note.content);
       this.clear_tags();
       this.init_tags(note.tags);
+      this.update_checkbox_checked_tags();
     }
   }
 
@@ -402,6 +524,9 @@ export class WriteableStickyNote extends AbstractStickyNote {
     // text equals the old, no signal fires and the next real edit would be
     // silently swallowed. Always clear it once loading has finished.
     this.updating = false;
+    // Loading suppresses the "changed" handler, so derive the hidden
+    // prefixes (and their anchor widgets' scan) explicitly here.
+    this.update_checkbox_prefix_tags();
   }
 
   change<T extends keyof Note>(key: T, value: Note[T]) {
@@ -423,6 +548,8 @@ export class WriteableStickyNote extends AbstractStickyNote {
         return;
       }
       this.update_links();
+      this.update_checkbox_checked_tags();
+      this.update_checkbox_prefix_tags();
       const note = this.note;
       if (!note) return;
       if (this.buffer.text === note.content) return;
@@ -473,6 +600,295 @@ export class WriteableStickyNote extends AbstractStickyNote {
     this.change("tags", tags);
   }
 
+  // Every checkbox item in the buffer, with the offsets the window
+  // needs to anchor its toggle-icon widget (`anchorOffset`, just after
+  // the indent), flip its state char (`stateOffset`), shrink the
+  // prefix glyphs up to `zeroSizeEndOffset` (the separating space
+  // stays normal size; see checkbox_prefix_tag), and where the item
+  // text starts (`textOffset`).
+  checkbox_lines() {
+    const buffer = this.buffer;
+    const lines: {
+      lineStartOffset: number;
+      lineEndOffset: number;
+      anchorOffset: number;
+      stateOffset: number;
+      textOffset: number;
+      zeroSizeEndOffset: number;
+      checked: boolean;
+    }[] = [];
+
+    let iter = buffer.get_start_iter();
+    while (!iter.is_end()) {
+      const line_start = iter.copy();
+      const line_end = line_end_iter(line_start);
+      const parsed = parse_checkbox_line(
+        buffer.get_text(line_start, line_end, false),
+      );
+      if (parsed) {
+        const anchor_offset = line_start.get_offset() +
+          parsed.indent.length;
+        const text_offset = line_start.get_offset() + parsed.prefixLength;
+        lines.push({
+          lineStartOffset: line_start.get_offset(),
+          lineEndOffset: line_end.get_offset(),
+          anchorOffset: anchor_offset,
+          stateOffset: anchor_offset + 3, // `- [` then the state char
+          textOffset: text_offset,
+          zeroSizeEndOffset: text_offset -
+            (parsed.hasTrailingSpace ? 1 : 0),
+          checked: parsed.checked,
+        });
+      }
+      iter = line_end;
+      if (!iter.is_end()) iter.forward_char();
+    }
+    return lines;
+  }
+
+  // Shrink every `- [ ]` (but not its trailing space) to zero width
+  // and indent the line by the icon width (the window overlays a
+  // toggle-icon widget in that indent). Derived like the checked
+  // strikethrough: recomputed from the text on every change, applied
+  // in the writable window only.
+  update_checkbox_prefix_tags() {
+    const buffer = this.buffer;
+    buffer.remove_tag(
+      this.checkbox_prefix_tag,
+      buffer.get_start_iter(),
+      buffer.get_end_iter(),
+    );
+    buffer.remove_tag(
+      this.checkbox_indent_tag,
+      buffer.get_start_iter(),
+      buffer.get_end_iter(),
+    );
+    for (const line of this.checkbox_lines()) {
+      buffer.apply_tag(
+        this.checkbox_prefix_tag,
+        buffer.get_iter_at_offset(line.anchorOffset),
+        buffer.get_iter_at_offset(line.zeroSizeEndOffset),
+      );
+      buffer.apply_tag(
+        this.checkbox_indent_tag,
+        buffer.get_iter_at_offset(line.lineStartOffset),
+        buffer.get_iter_at_offset(line.lineEndOffset),
+      );
+    }
+  }
+
+  // Flip the state char at `stateOffset` (` ` ↔ `x`). The buffer
+  // `changed` handler persists the new content and re-derives the
+  // checked-item strikethrough, so nothing else is needed here.
+  toggle_checkbox_at(stateOffset: number, checked: boolean) {
+    const buffer = this.buffer;
+    buffer.begin_user_action();
+    const start = buffer.get_iter_at_offset(stateOffset);
+    const end = buffer.get_iter_at_offset(stateOffset + 1);
+    buffer.delete(start, end);
+    buffer.insert(start, checked ? " " : "x", -1);
+    buffer.end_user_action();
+  }
+
+  // The lines a toolbar list action applies to: the selected lines
+  // expanded to whole lines (a selection ending at column 0 does not
+  // touch the following line), or the whole buffer when nothing is
+  // selected.
+  private target_lines() {
+    const buffer = this.buffer;
+    const [has_selection, sel_start, sel_end] =
+      buffer.get_selection_bounds();
+    const start = has_selection
+      ? sel_start.copy()
+      : buffer.get_start_iter();
+    let end = has_selection ? sel_end.copy() : buffer.get_end_iter();
+    start.set_line_offset(0);
+    if (
+      has_selection && end.get_offset() > start.get_offset() &&
+      end.get_line_offset() === 0
+    ) {
+      end.backward_char();
+    }
+    end = line_end_iter(end);
+
+    const lines: { offset: number; text: string }[] = [];
+    let iter = start.copy();
+    while (true) {
+      const line_start = iter.copy();
+      const line_end = line_end_iter(line_start);
+      lines.push({
+        offset: line_start.get_offset(),
+        text: buffer.get_text(line_start, line_end, false),
+      });
+      if (line_end.compare(end) >= 0) break;
+      iter = line_end;
+      iter.forward_char();
+    }
+    return { has_selection, start, end, lines };
+  }
+
+  // Apply marker-only edits (offsets in the pre-edit buffer) bottom-to
+  // top so earlier offsets stay valid and formatting/link tags on the
+  // untouched text survive, then restore cursor/selection at the same
+  // logical place via marks that ride along through the edits.
+  private apply_line_edits(
+    start: Gtk.TextIter,
+    end: Gtk.TextIter,
+    has_selection: boolean,
+    edits: { start: number; end: number; replacement: string }[],
+  ) {
+    const buffer = this.buffer;
+    const insert_mark = buffer.create_mark(
+      null,
+      buffer.get_iter_at_mark(buffer.get_insert()),
+      true,
+    );
+    const range_start_mark = buffer.create_mark(null, start, true);
+    const range_end_mark = buffer.create_mark(null, end, false);
+
+    buffer.begin_user_action();
+    for (const edit of [...edits].reverse()) {
+      const edit_start = buffer.get_iter_at_offset(edit.start);
+      const edit_end = buffer.get_iter_at_offset(edit.end);
+      if (edit.start !== edit.end) buffer.delete(edit_start, edit_end);
+      if (edit.replacement) {
+        buffer.insert(edit_start, edit.replacement, -1);
+      }
+    }
+    buffer.end_user_action();
+
+    const insert_offset = buffer
+      .get_iter_at_mark(insert_mark)
+      .get_offset();
+    const range_start_offset = buffer
+      .get_iter_at_mark(range_start_mark)
+      .get_offset();
+    const range_end_offset = buffer
+      .get_iter_at_mark(range_end_mark)
+      .get_offset();
+    buffer.delete_mark(insert_mark);
+    buffer.delete_mark(range_start_mark);
+    buffer.delete_mark(range_end_mark);
+
+    if (has_selection) {
+      buffer.select_range(
+        buffer.get_iter_at_offset(range_start_offset),
+        buffer.get_iter_at_offset(range_end_offset),
+      );
+    } else {
+      buffer.place_cursor(buffer.get_iter_at_offset(insert_offset));
+    }
+  }
+
+  // Toolbar action: convert the selected lines (whole note when nothing
+  // is selected) to `- [ ] …` items, or strip the prefixes when every
+  // non-empty target line already is a checkbox item. Edits touch only
+  // each line's marker, applied bottom-to-top, so formatting/link tags
+  // on the item text survive and their offsets shift automatically.
+  toggle_checkbox_list() {
+    if (!this.note) return;
+
+    const { has_selection, start, end, lines } = this.target_lines();
+
+    const non_blank = lines.filter((line) => !/^\s*$/.test(line.text));
+    if (non_blank.length === 0) return;
+    const strip = non_blank.every((line) =>
+      parse_checkbox_line(line.text) !== null
+    );
+
+    const edits: { start: number; end: number; replacement: string }[] = [];
+    for (const line of lines) {
+      if (/^\s*$/.test(line.text)) continue;
+      const checkbox = parse_checkbox_line(line.text);
+      if (strip) {
+        if (!checkbox) continue; // unreachable: strip implies all checkbox
+        edits.push({
+          start: line.offset + checkbox.indent.length,
+          end: line.offset + checkbox.prefixLength,
+          replacement: "",
+        });
+      } else if (checkbox) {
+        continue; // already an item: keep its checked state
+      } else {
+        const marker = parse_list_marker_line(line.text);
+        const indent = marker?.indent ??
+          (line.text.match(/^\s*/)![0]);
+        const from = line.offset + indent.length;
+        edits.push({
+          start: from,
+          end: marker ? from + marker.markerLength : from,
+          replacement: "- [ ] ",
+        });
+      }
+    }
+    if (edits.length === 0) return;
+
+    this.apply_line_edits(start, end, has_selection, edits);
+
+    this.update_checkbox_checked_tags();
+    const tags = this.get_tags();
+    if (!compare_tags(tags, this.note.tags)) this.change("tags", tags);
+  }
+
+  // Toolbar action: convert the selected lines (whole note when nothing
+  // is selected) to a numbered list `1. …`, `2. …`, …, or strip the
+  // numbers when every non-empty target line already is an ordered
+  // item. Existing bullet/numbered/checkbox markers are replaced (not
+  // nested) and numbering then runs sequentially from 1 across the
+  // target — blank lines are preserved and do not restart it, matching
+  // how plain numbered text continues on Enter. Indentation is kept.
+  // Marker-only edits like toggle_checkbox_list, so tags survive.
+  toggle_ordered_list() {
+    if (!this.note) return;
+
+    const { has_selection, start, end, lines } = this.target_lines();
+
+    const is_ordered = (text: string) => /^\s*\d+\. /.test(text);
+    const non_blank = lines.filter((line) => !/^\s*$/.test(line.text));
+    if (non_blank.length === 0) return;
+    const strip = non_blank.every((line) => is_ordered(line.text));
+
+    const edits: { start: number; end: number; replacement: string }[] = [];
+    let next_number = 0;
+    for (const line of lines) {
+      if (/^\s*$/.test(line.text)) continue;
+      const indent = line.text.match(/^\s*/)![0];
+      const from = line.offset + indent.length;
+      if (strip) {
+        const marker = parse_list_marker_line(line.text);
+        if (!marker) continue; // unreachable: strip implies all ordered
+        edits.push({
+          start: from,
+          end: from + marker.markerLength,
+          replacement: "",
+        });
+        continue;
+      }
+      next_number += 1;
+      const checkbox = parse_checkbox_line(line.text);
+      const marker = parse_list_marker_line(line.text);
+      edits.push({
+        start: from,
+        end: checkbox
+          ? line.offset + checkbox.prefixLength
+          : marker
+          ? from + marker.markerLength
+          : from,
+        replacement: `${next_number}. `,
+      });
+    }
+    if (edits.length === 0) return;
+
+    this.apply_line_edits(start, end, has_selection, edits);
+
+    // Former checkbox lines lose their derived strikethrough/prefix
+    // handling via the buffer "changed" handlers; refresh explicitly
+    // like toggle_checkbox_list does, then persist shifted tags.
+    this.update_checkbox_checked_tags();
+    const tags = this.get_tags();
+    if (!compare_tags(tags, this.note.tags)) this.change("tags", tags);
+  }
+
   on_text_inserted(
     buffer: Gtk.TextBuffer,
     loc: Gtk.TextIter,
@@ -496,25 +912,41 @@ export class WriteableStickyNote extends AbstractStickyNote {
       }
     };
 
+    // Checkbox items first: `- [ ] …` also starts with `- `, which the
+    // plain-bullet test below would misparse. `loc` sits just after the
+    // inserted newline, so the text before it is the line just ended.
+    const line_before = buffer.get_text(start_iter, loc, false)
+      .replace(/\n$/, "");
+    const checkbox = parse_checkbox_line(line_before);
+    if (checkbox) {
+      if (line_before.length === checkbox.prefixLength) {
+        // Empty item: repeating Enter ends the list (see continue_or_end).
+        buffer.delete(start_iter, loc);
+      } else {
+        buffer.insert(loc, `${checkbox.indent}- [ ] `, -1);
+      }
+      return;
+    }
+
+    // Ordered items: continue with the next number, preserving any
+    // indent (the previous first-space search only worked unindented).
+    const ordered = /^(\s*)(\d+)\. /.exec(line_before);
+    if (ordered) {
+      if (line_before.length === ordered[0].length) {
+        buffer.delete(start_iter, loc);
+      } else {
+        const next = Number.parseInt(ordered[2], 10) + 1;
+        buffer.insert(loc, `${ordered[1]}${next}. `, -1);
+      }
+      return;
+    }
+
     const end_iter = start_iter.copy();
     end_iter.forward_chars(2);
     const chars = buffer.get_text(start_iter, end_iter, false);
 
     if (/^[-+*] $/.test(chars)) {
       continue_or_end(2, `${chars[0]} `);
-      return;
-    }
-
-    const search_limit = start_iter.copy();
-    const search_end = start_iter.copy();
-    search_limit.forward_chars(10);
-    search_end.forward_find_char((ch) => ch === " ", search_limit);
-    search_end.forward_char();
-    const line_prefix = buffer.get_text(start_iter, search_end, false);
-
-    if (/^\d+\. $/.test(line_prefix)) {
-      const current_order = Number.parseInt(line_prefix.slice(0, -2), 10);
-      continue_or_end(line_prefix.length, `${current_order + 1}. `);
     }
   }
 }

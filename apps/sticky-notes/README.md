@@ -137,6 +137,32 @@ Launch **Sticky Notes** from the applications menu. `-n` opens a new note,
 for autostart). Position saving (with the extension) is automatic —
 arrange your notes and stop moving them.
 
+### Checkbox lists
+
+The checkbox button in a note's formatting toolbar turns lines into a
+checklist: with text selected it converts the selected lines, with no
+selection the whole note. Items are stored as plain Markdown task lines
+(`- [ ] item`), but in the note window each one shows a clickable
+checkbox icon instead of the literal prefix (the All Notes preview shows
+the plain text). Click the icon to check an item off (its text is struck
+through) or back on. Pressing the button again when every
+target line is already a checkbox item removes the checkboxes. Pressing
+Enter at the end of an item starts a new unchecked item, and Enter on an
+empty item ends the list — like the plain `-` lists. Hand-typed or pasted
+`- [ ]`/`- [x]` lines work the same way.
+
+### Ordered lists
+
+The rightmost (ordered-list) button in the formatting toolbar turns lines
+into a numbered list (`1. …`, `2. …`, …): with text selected it converts the
+selected lines, with no selection the whole note. Numbering runs from 1
+across the converted lines (blank lines are kept as-is), and existing
+`-`/`1.`/`- [ ]` markers are replaced rather than nested. Pressing the
+button again when every target line is already numbered removes the
+numbers. Pressing Enter at the end of a numbered item continues with the
+next number on the new line, and Enter on an empty numbered item ends the
+list — the same auto-continue plain `1.` lists have always had.
+
 ### Snapping & alignment guides
 
 With the extension enabled, dragging (or resizing) a note near another note

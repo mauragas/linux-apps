@@ -222,22 +222,82 @@ def read_keepalive_state() -> dict[str, object] | None:
     return read_json_file(fan_keepalive_state_path())
 
 
+class _PreserveStateField:
+    """Sentinel: keep any existing override field in the state file."""
+
+
+_PRESERVE_MANUAL_PERCENT = _PreserveStateField()
+_PRESERVE_MANUAL_COLOR = _PreserveStateField()
+
+
+def read_manual_percent(state: dict[str, object] | None) -> int | None:
+    """Manual fan-percent override recorded by set-fan-percent, if any.
+
+    While set, the watch tick honors it instead of normalizing the fan
+    percent back to the 20%/30% default/boost values (thermal boost
+    still acts as a 30% floor). Cleared on daemon/profile start.
+    """
+    if not isinstance(state, dict):
+        return None
+    value = state.get("manualPercent")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return clamp_percent(value)
+
+
+def read_manual_color(state: dict[str, object] | None) -> tuple[int, int, int] | None:
+    """Manual LED color override recorded by set-static-color, if any.
+
+    While set, the watcher drives this color instead of the red/green
+    fan-state colors. Cleared on daemon/profile start.
+    """
+    if not isinstance(state, dict):
+        return None
+    return normalize_keepalive_color(state.get("manualColor"))
+
+
 def write_keepalive_state(
     percent: int,
     color: tuple[int, int, int] | None = None,
+    manual_percent: int | None | _PreserveStateField = _PRESERVE_MANUAL_PERCENT,
+    manual_color: tuple[int, int, int] | None | _PreserveStateField = _PRESERVE_MANUAL_COLOR,
 ) -> None:
     payload: dict[str, object] = {
         "percent": clamp_percent(percent),
         "updatedAt": time.time(),
     }
 
+    existing_state = None
+    if (
+        color is None
+        or isinstance(manual_percent, _PreserveStateField)
+        or isinstance(manual_color, _PreserveStateField)
+    ):
+        existing_state = read_keepalive_state()
+
     serialized_color = serialize_keepalive_color(color)
     if serialized_color is None:
-        existing_state = read_keepalive_state()
         serialized_color = serialize_keepalive_color(read_keepalive_color(existing_state))
 
     if serialized_color is not None:
         payload["color"] = serialized_color
+
+    resolved_manual = (
+        read_manual_percent(existing_state)
+        if isinstance(manual_percent, _PreserveStateField)
+        else manual_percent
+    )
+    if resolved_manual is not None:
+        payload["manualPercent"] = clamp_percent(resolved_manual)
+
+    resolved_manual_color = (
+        read_manual_color(existing_state)
+        if isinstance(manual_color, _PreserveStateField)
+        else manual_color
+    )
+    serialized_manual_color = serialize_keepalive_color(resolved_manual_color)
+    if serialized_manual_color is not None:
+        payload["manualColor"] = serialized_manual_color
 
     write_json_file(fan_keepalive_state_path(), payload)
 
@@ -323,7 +383,25 @@ def read_keepalive_color(state: dict[str, object] | None) -> tuple[int, int, int
 
 
 def get_keepalive_device_identity(info: dict[str, object]) -> str | None:
-    for key in ("usbDevicePath", "hidrawPath", "hidrawName"):
+    # Prefer the stable USB device path: hidraw names flap on every
+    # fan-write rebind (hidraw7 <-> hidraw8 <-> hidraw11), and treating
+    # each rename as a new device made the keepalive rewrite red while
+    # the watcher rewrote green (red/green switching). find_cooling_pad_
+    # device() carries usbDevicePath only inside candidates, not at the
+    # top level, so look there too -- all candidates are the same pad.
+    usb_path = info.get("usbDevicePath")
+    if isinstance(usb_path, str) and usb_path:
+        return usb_path
+
+    candidates = info.get("candidates")
+    if isinstance(candidates, list):
+        for candidate in candidates:
+            if isinstance(candidate, dict):
+                candidate_usb_path = candidate.get("usbDevicePath")
+                if isinstance(candidate_usb_path, str) and candidate_usb_path:
+                    return candidate_usb_path
+
+    for key in ("hidrawPath", "hidrawName"):
         value = info.get(key)
         if isinstance(value, str) and value:
             return value
@@ -578,7 +656,7 @@ def _read_actual_fan_status_once(device_info: dict[str, object]) -> dict[str, ob
     try:
         hidraw_name = get_control_hidraw_name(device_info)
         fd = open_device(hidraw_name)
-    except (PermissionError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         return {
             "fanStatusKnown": False,
             "fanReadError": str(exc),
@@ -612,8 +690,10 @@ def read_actual_fan_status(info: dict[str, object] | None = None) -> dict[str, o
     Unlike the hidapi feature-report readback (which echoes the last curve
     written), this control GET returns 0 when the pad's fan button is off,
     even though a curve is stored. Each fan-curve write briefly resets the
-    fan HID interface (the hidraw node is recreated), so opens/reads that
-    land in that window fail transiently and are retried a few times.
+    fan HID interface (the hidraw node is recreated, sometimes under a new
+    number), so opens/reads that land in that window fail transiently --
+    PermissionError or FileNotFoundError from the vanishing node -- and are
+    retried a few times instead of crashing the caller.
     """
     device_info = info if info is not None else find_cooling_pad_device()
     if not device_info.get("present"):
@@ -683,6 +763,7 @@ def read_fan_status(info: dict[str, object] | None = None) -> dict[str, object]:
         "keepaliveActive": keepalive_pid is not None,
         "keepalivePid": keepalive_pid,
         "keepalivePercent": keepalive_percent,
+        "manualColor": serialize_keepalive_color(read_manual_color(keepalive_state)),
         "error": error,
     }
 
@@ -1098,6 +1179,7 @@ def apply_watch_color(
     *,
     off: bool,
     color_writer: Callable[[int, int, int], object] = _write_watch_color,
+    manual_color: tuple[int, int, int] | None = None,
 ) -> None:
     if info.get("present") is not True:
         state.applied_color = None
@@ -1111,7 +1193,9 @@ def apply_watch_color(
     if identity is not None:
         state.last_device_identity = identity
 
-    desired = PAD_OFF_RGB if off else PAD_ON_RGB
+    # A manual set-static-color override sticks until cleared on
+    # daemon/profile start; otherwise mirror the fan state color.
+    desired = manual_color if manual_color is not None else (PAD_OFF_RGB if off else PAD_ON_RGB)
     if state.applied_color == desired:
         return
 
@@ -1146,23 +1230,44 @@ def run_pad_watch_tick(
     present = info.get("present") is True
     fan_status = fan_status_reader(info) if present else {}
     off = is_pad_off(info, fan_status)
-    apply_watch_color(state, info, off=off, color_writer=color_writer)
+
+    # Read the state file once: manual color/percent overrides recorded
+    # by one-shot set-static-color/set-fan-percent commands win over the
+    # watcher's state colors and the default/boost percents below.
+    file_state = state_reader()
+    apply_watch_color(
+        state, info, off=off, color_writer=color_writer,
+        manual_color=read_manual_color(file_state),
+    )
 
     # Temperatures are pad-independent: needed for the off notification
     # snapshot even while the pad is unplugged, and for boost while present.
     readings = readings_reader()
+
+    # A manual set-fan-percent records manualPercent in the state file;
+    # while present it is the desired percent (thermal boost still acts
+    # as a BOOST_FAN_PERCENT floor under sustained heat). Out-of-band
+    # percent-only writes without manualPercent are normalized back below.
+    manual_percent = read_manual_percent(file_state)
     if present:
-        desired_percent = evaluate_fan_boost(state, now=current, readings=readings)
+        boosted_percent = evaluate_fan_boost(state, now=current, readings=readings)
+        if manual_percent is None:
+            desired_percent = boosted_percent
+        elif state.boosted:
+            desired_percent = max(manual_percent, BOOST_FAN_PERCENT)
+        else:
+            desired_percent = manual_percent
     else:
         # Reconnect starts from the default profile with fresh sustained
         # windows, matching daemon start after boot/login.
         state.reset_fan_boost()
-        desired_percent = DEFAULT_FAN_PERCENT
+        desired_percent = (
+            DEFAULT_FAN_PERCENT if manual_percent is None else manual_percent
+        )
 
     # Compare against the keepalive state file (the percent the loop actually
-    # applies), not just internal tracking, so manual out-of-band changes are
+    # applies), not just internal tracking, so out-of-band changes are
     # normalized back to the desired percent on this poll.
-    file_state = state_reader()
     file_percent = (
         clamp_percent(file_state.get("percent", desired_percent))
         if isinstance(file_state, dict)
@@ -1178,7 +1283,13 @@ def run_pad_watch_tick(
     else:
         state.fan_percent = desired_percent
 
-    return evaluate_pad_watch(state, now=current, off=off, readings=readings, notifier=notifier)
+    # A deliberate manual 0% means the fan is stopped on purpose: keep
+    # the red "off" LED color above, but don't raise off/overheating
+    # notifications for it. Boost can still override it under heat.
+    return evaluate_pad_watch(
+        state, now=current, off=off and manual_percent != 0,
+        readings=readings, notifier=notifier,
+    )
 
 
 def read_thermal_status(info: dict[str, object] | None = None) -> dict[str, object]:
@@ -1224,7 +1335,7 @@ def apply_profile(percent: float, red: int, green: int, blue: int) -> dict[str, 
     target_rpm = percent_to_rpm(normalized_percent)
     info = find_cooling_pad_device()
 
-    write_keepalive_state(normalized_percent, color=normalized_color)
+    write_keepalive_state(normalized_percent, color=normalized_color, manual_percent=None, manual_color=None)
     if not info.get("present"):
         keepalive_meta = ensure_fan_keepalive_running(normalized_percent, color=normalized_color)
         return {
@@ -1269,7 +1380,7 @@ def run_profile_daemon(percent: float, red: int, green: int, blue: int) -> int:
         clamp_byte(green),
         clamp_byte(blue),
     )
-    write_keepalive_state(normalized_percent, color=normalized_color)
+    write_keepalive_state(normalized_percent, color=normalized_color, manual_percent=None, manual_color=None)
     return run_fan_keepalive()
 
 
@@ -1312,42 +1423,68 @@ def refresh_keepalive_color(
     info: dict[str, object],
     color: tuple[int, int, int] | None,
     last_device_identity: str | None,
-) -> str | None:
+) -> tuple[str | None, bool]:
+    """Return (identity, wrote_color) for this iteration.
+
+    wrote_color tells the caller the keepalive just overwrote the LED
+    color (with the state-file color), so the watcher's applied-color
+    cache must be invalidated or it will skip re-asserting the correct
+    on/off color and the pad stays on the keepalive color (red).
+    """
     current_device_identity = get_keepalive_device_identity(info)
     if color is None:
-        return current_device_identity
+        return current_device_identity, False
 
     if current_device_identity == last_device_identity:
-        return last_device_identity
+        return last_device_identity, False
 
     color_result = write_static_color(*color)
     if color_result.get("ok") is True:
-        return current_device_identity
+        return current_device_identity, True
 
-    return None
+    return None, False
 
 
 def run_keepalive_iteration(
     state: dict[str, object],
     last_device_identity: str | None,
-) -> tuple[bool, str | None, dict[str, object]]:
+) -> tuple[bool, str | None, dict[str, object], bool]:
     percent = clamp_percent(state.get("percent", 0))
     if percent <= 0:
-        return False, last_device_identity, {}
+        # Manual 0% (or a transient zero before the tick normalizes it):
+        # hold instead of exiting -- exiting here would kill the systemd
+        # daemon permanently (clean exit, never restarted) and lose the
+        # watcher. Skip the fan write; the tick still runs and either
+        # keeps the manual 0 or restores the default/boost percent.
+        info = find_cooling_pad_device()
+        if info.get("present") is not True:
+            return True, None, info, False
+        return True, last_device_identity, info, False
 
     info = find_cooling_pad_device()
     if info.get("present") is not True:
-        return True, None, info
+        return True, None, info, False
 
-    color = read_keepalive_color(state)
-    next_device_identity = refresh_keepalive_color(info, color, last_device_identity)
+    # On reconnect the watcher color is rewritten from the state file:
+    # a manual color override wins over the profile color there too.
+    color = read_manual_color(state) or read_keepalive_color(state)
+    next_device_identity, color_written = refresh_keepalive_color(
+        info, color, last_device_identity
+    )
     _normalized_percent, _target_rpm, report = build_fan_write_request(percent)
     try:
         send_fan_report_once(report)
     except (OSError, RuntimeError):
-        return True, None, info
+        # Preserve the identity (including a color just written above):
+        # resetting it to None makes the next iteration rewrite the
+        # state-file color (red), and the watcher -- whose applied-color
+        # cache still holds green for the unchanged device identity --
+        # would never rewrite green, leaving the pad stuck on red after
+        # a transient fan-write failure (e.g. during a manual speed
+        # change, when one-shot/GUI helpers contend for the device).
+        return True, next_device_identity, info, color_written
 
-    return True, next_device_identity, info
+    return True, next_device_identity, info, color_written
 
 
 def wait_for_direct_fan_status(
@@ -1374,9 +1511,12 @@ def wait_for_direct_fan_status(
 def ensure_fan_keepalive_running(
     percent: int,
     color: tuple[int, int, int] | None = None,
+    manual_percent: int | None | _PreserveStateField = _PRESERVE_MANUAL_PERCENT,
 ) -> dict[str, object]:
     normalized_percent = clamp_percent(percent)
-    write_keepalive_state(normalized_percent, color=color)
+    write_keepalive_state(
+        normalized_percent, color=color, manual_percent=manual_percent
+    )
 
     pid = read_keepalive_pid()
     if pid is not None:
@@ -1408,6 +1548,7 @@ def run_fan_keepalive() -> int:
     write_keepalive_pid(os.getpid())
     last_state: dict[str, object] | None = None
     last_device_identity: str | None = None
+    absent_streak = 0
     watch_state = PadWatchState()
 
     try:
@@ -1417,14 +1558,51 @@ def run_fan_keepalive() -> int:
                 break
 
             last_state = state
-            should_continue, last_device_identity, device_info = run_keepalive_iteration(
-                state,
-                last_device_identity,
-            )
+            previous_identity = last_device_identity
+            try:
+                (
+                    should_continue,
+                    last_device_identity,
+                    device_info,
+                    color_written,
+                ) = run_keepalive_iteration(
+                    state,
+                    last_device_identity,
+                )
+            except (OSError, RuntimeError, RazerProtocolError, ValueError) as exc:
+                _watch_log(f"keepalive iteration failed, will retry: {exc}")
+                time.sleep(FAN_KEEPALIVE_INTERVAL_MS / 1000.0)
+                continue
             if not should_continue:
                 break
 
-            run_pad_watch_tick(watch_state, device_info)
+            # Debounce absent-device identity resets: enumeration can
+            # miss the pad for an iteration during a hidraw rebind, and
+            # resetting the identity then makes the next iteration
+            # rewrite the state-file color (red flash) before the
+            # watcher restores the state color. Only a sustained
+            # absence counts as a disconnect/reconnect.
+            if device_info.get("present") is not True:
+                absent_streak += 1
+                if absent_streak < 3 and previous_identity is not None:
+                    last_device_identity = previous_identity
+            else:
+                absent_streak = 0
+
+            if color_written:
+                # The keepalive just overwrote the LED color; make the
+                # watcher re-assert the on/off color on this tick instead
+                # of trusting its applied-color cache.
+                watch_state.applied_color = None
+
+            # The watcher must never kill the daemon: a transient hidraw
+            # rebind (each fan-curve write recreates the node) can fail a
+            # read/write mid-tick, and a crashed daemon re-applies the red
+            # off-profile on every systemd restart (red/green blinking).
+            try:
+                run_pad_watch_tick(watch_state, device_info)
+            except (OSError, RazerProtocolError, ValueError) as exc:
+                _watch_log(f"watch tick failed, will retry next poll: {exc}")
 
             time.sleep(FAN_KEEPALIVE_INTERVAL_MS / 1000.0)
     finally:
@@ -1916,7 +2094,7 @@ def write_static_color(red: int, green: int, blue: int) -> dict[str, object]:
     try:
         hidraw_name = get_control_hidraw_name(info)
         fd = open_device(hidraw_name)
-    except (PermissionError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         return {
             **info,
             "ok": False,
@@ -1967,7 +2145,7 @@ def write_brightness(percent: float) -> dict[str, object]:
     try:
         hidraw_name = get_control_hidraw_name(info)
         fd = open_device(hidraw_name)
-    except (PermissionError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         return {
             **info,
             "ok": False,
@@ -2007,7 +2185,7 @@ def write_lights_off() -> dict[str, object]:
     try:
         hidraw_name = get_control_hidraw_name(info)
         fd = open_device(hidraw_name)
-    except (PermissionError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         return {
             **info,
             "ok": False,
@@ -2048,7 +2226,7 @@ def soft_power_off() -> dict[str, object]:
     try:
         hidraw_name = get_control_hidraw_name(info)
         fd = open_device(hidraw_name)
-    except (PermissionError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         return {
             **info,
             "ok": False,
@@ -2092,7 +2270,7 @@ def read_status() -> dict[str, object]:
     try:
         hidraw_name = get_control_hidraw_name(info)
         fd = open_device(hidraw_name)
-    except (PermissionError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         return {
             **info,
             "ok": False,
@@ -2144,11 +2322,24 @@ def write_percent(percent: float) -> dict[str, object]:
         normalized_percent, target_rpm, report = build_fan_write_request(percent)
 
         if normalized_percent <= 0:
-            stop_fan_keepalive()
+            if read_keepalive_pid() is None:
+                stop_fan_keepalive()
+            else:
+                # Record a manual 0% override for the running daemon to
+                # honor (its loop holds at 0 and its tick keeps 0, apart
+                # from the thermal-boost floor). Never SIGTERM the
+                # keepalive here: that pid may be the systemd service
+                # main process, whose clean exit Restart=on-failure
+                # never revives -- the watcher would be gone for good.
+                write_keepalive_state(0, manual_percent=0)
             send_fan_report_once(report)
             return verify_fan_write_result(info, normalized_percent, target_rpm, report)
 
-        keepalive_meta = ensure_fan_keepalive_running(normalized_percent)
+        # Record the manual override so the daemon watch tick honors
+        # this percent instead of normalizing it back to 20%/30%.
+        keepalive_meta = ensure_fan_keepalive_running(
+            normalized_percent, manual_percent=normalized_percent
+        )
         return verify_keepalive_fan_write_result(
             info,
             normalized_percent,
@@ -2208,13 +2399,39 @@ def emit_percent_command(argv: list[str], writer) -> int:
     return emit(writer(percent))
 
 
+def record_manual_color_override(color: tuple[int, int, int]) -> None:
+    """Persist a manual set-static-color choice for the running daemon.
+
+    Preserves the current percent/manualPercent/color in the state file;
+    cleared on daemon/profile start (see write_keepalive_state calls in
+    run_profile_daemon/apply_profile) and on shutdown (state cleared).
+    """
+    existing = read_keepalive_state()
+    percent = DEFAULT_FAN_PERCENT
+    if isinstance(existing, dict):
+        percent_value = existing.get("percent")
+        if isinstance(percent_value, (int, float)) and not isinstance(percent_value, bool):
+            percent = clamp_percent(percent_value)
+    write_keepalive_state(percent, manual_color=color)
+
+
 def emit_static_color_command(argv: list[str]) -> int:
     rgb_values, error_code = parse_rgb_args(argv)
     if error_code is not None:
         return error_code
 
     red, green, blue = rgb_values
-    return emit(write_static_color(red, green, blue))
+    result = write_static_color(red, green, blue)
+    if result.get("ok") is True:
+        try:
+            record_manual_color_override((clamp_byte(red), clamp_byte(green), clamp_byte(blue)))
+        except OSError as exc:
+            return emit({
+                **result,
+                "ok": False,
+                "error": f"Color was set but recording the manual override failed: {exc}",
+            })
+    return emit(result)
 
 
 def emit_apply_profile_command(argv: list[str]) -> int:

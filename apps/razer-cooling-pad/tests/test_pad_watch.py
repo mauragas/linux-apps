@@ -574,6 +574,69 @@ class RunPadWatchTickTests(unittest.TestCase):
         self.assertEqual(percent_calls, [cooling_pad_hid.DEFAULT_FAN_PERCENT])
         self.assertEqual(state.fan_percent, cooling_pad_hid.DEFAULT_FAN_PERCENT)
 
+    def test_tick_honors_manual_percent_override(self) -> None:
+        for manual in (50, 10):
+            state = cooling_pad_hid.PadWatchState()
+            percent_calls: list[int] = []
+
+            cooling_pad_hid.run_pad_watch_tick(
+                state, {"present": True}, now=0.0,
+                fan_status_reader=lambda info: {"fanStatusKnown": True, "rpm": 1000},
+                readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
+                color_writer=lambda r, g, b: None,
+                percent_writer=percent_calls.append,
+                state_reader=lambda m=manual: {"percent": m, "manualPercent": m},
+            )
+
+            self.assertEqual(percent_calls, [])
+            self.assertEqual(state.fan_percent, manual)
+
+    def test_tick_honors_manual_color_override(self) -> None:
+        # A manual set-static-color sticks: watcher drives it whether
+        # the fan reads as running (green) or off (red).
+        for rpm in (1000, 0):
+            state = cooling_pad_hid.PadWatchState()
+            color_calls: list[tuple[int, int, int]] = []
+
+            cooling_pad_hid.run_pad_watch_tick(
+                state, {"present": True}, now=0.0,
+                fan_status_reader=lambda info, r=rpm: {"fanStatusKnown": True, "rpm": r},
+                readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
+                color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+                percent_writer=lambda percent: None,
+                state_reader=lambda: {
+                    "percent": 20,
+                    "manualColor": {"red": 0, "green": 0, "blue": 255},
+                },
+            )
+
+            self.assertEqual(color_calls, [(0, 0, 255)])
+            self.assertEqual(state.applied_color, (0, 0, 255))
+
+    def test_tick_manual_zero_holds_without_off_notifications(self) -> None:
+        state = cooling_pad_hid.PadWatchState()
+        percent_calls: list[int] = []
+        color_calls: list[tuple[int, int, int]] = []
+        notifier = FakeNotifier()
+
+        def tick(now):
+            cooling_pad_hid.run_pad_watch_tick(
+                state, {"present": True}, now=now,
+                fan_status_reader=lambda info: {"fanStatusKnown": True, "rpm": 0},
+                readings_reader=lambda: LOW_READINGS, notifier=notifier,
+                color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+                percent_writer=percent_calls.append,
+                state_reader=lambda: {"percent": 0, "manualPercent": 0},
+            )
+
+        tick(0.0)
+        tick(30.0)  # past OFF_GRACE_SECONDS: a genuine off would notify
+
+        self.assertEqual(percent_calls, [])
+        self.assertEqual(state.fan_percent, 0)
+        self.assertEqual(notifier.calls, [])
+        self.assertEqual(color_calls, [cooling_pad_hid.PAD_OFF_RGB])
+
 
 HOT_BOOST_READINGS = [
     cooling_pad_hid.ThermalReading("cpu", "Tctl", 76.0),
@@ -701,6 +764,35 @@ class FanBoostTests(unittest.TestCase):
         self.assertFalse(state.boosted)
         self.assertIsNone(state.high_since)
         self.assertEqual(state.fan_percent, cooling_pad_hid.DEFAULT_FAN_PERCENT)
+
+    def test_tick_manual_percent_boost_floor(self) -> None:
+        # Manual override sticks, but sustained heat still raises the
+        # fan to the boost floor instead of honoring a low manual value.
+        state = cooling_pad_hid.PadWatchState()
+        percent_calls: list[int] = []
+        file_percent = [10]
+
+        def percent_writer(percent):
+            percent_calls.append(percent)
+            file_percent[0] = percent
+
+        def tick(now):
+            cooling_pad_hid.run_pad_watch_tick(
+                state, {"present": True}, now=now,
+                fan_status_reader=lambda info: {"fanStatusKnown": True, "rpm": 1000},
+                readings_reader=lambda: HOT_BOOST_READINGS, notifier=FakeNotifier(),
+                color_writer=lambda r, g, b: None,
+                percent_writer=percent_writer,
+                state_reader=lambda: {"percent": file_percent[0], "manualPercent": 10},
+            )
+
+        tick(0.0)
+        tick(60.0)
+        self.assertEqual(percent_calls, [])
+        self.assertEqual(state.fan_percent, 10)
+        tick(120.0)
+        self.assertEqual(percent_calls, [cooling_pad_hid.BOOST_FAN_PERCENT])
+        self.assertEqual(state.fan_percent, cooling_pad_hid.BOOST_FAN_PERCENT)
 
     def test_percent_write_failure_retries_next_tick(self) -> None:
         state = cooling_pad_hid.PadWatchState()
@@ -838,6 +930,56 @@ class ActualFanStatusTests(unittest.TestCase):
         sleep.assert_called_once_with(cooling_pad_hid.ACTUAL_FAN_READ_RETRY_SECONDS)
         self.assertTrue(status["fanStatusKnown"])
         self.assertEqual(status["rpm"], 0)
+
+    def test_read_actual_fan_status_retries_missing_hidraw_node(self) -> None:
+        # Regression: every fan-curve write briefly recreates the hidraw
+        # node, so opens can fail with FileNotFoundError (not just
+        # PermissionError). That must be retried/reported unknown, not
+        # propagate and crash the daemon (red/green blink on each restart).
+        with tempfile.TemporaryDirectory() as temp_dir:
+            fd = os.open(Path(temp_dir) / "fake-hidraw", os.O_RDWR | os.O_CREAT)
+            with mock.patch.object(
+                cooling_pad_hid,
+                "open_device",
+                side_effect=[
+                    FileNotFoundError(2, "No such file or directory", "/dev/hidraw7"),
+                    fd,
+                ],
+            ) as open_device, \
+                 mock.patch.object(
+                     cooling_pad_hid, "send_razer_report", return_value=_fan_value_response(21)
+                 ), \
+                 mock.patch.object(cooling_pad_hid.time, "sleep") as sleep:
+                status = cooling_pad_hid.read_actual_fan_status(self._info())
+
+        self.assertEqual(open_device.call_count, 2)
+        sleep.assert_called_once_with(cooling_pad_hid.ACTUAL_FAN_READ_RETRY_SECONDS)
+        self.assertTrue(status["fanStatusKnown"])
+        self.assertEqual(status["rpm"], 1050)
+
+    def test_read_actual_fan_status_persistent_missing_node_is_unknown(self) -> None:
+        with mock.patch.object(
+            cooling_pad_hid,
+            "open_device",
+            side_effect=FileNotFoundError(2, "No such file or directory", "/dev/hidraw7"),
+        ), mock.patch.object(cooling_pad_hid.time, "sleep"):
+            status = cooling_pad_hid.read_actual_fan_status(self._info())
+
+        self.assertFalse(status["fanStatusKnown"])
+        self.assertIn("hidraw7", str(status["fanReadError"]))
+
+    def test_write_static_color_missing_hidraw_node_is_error_result(self) -> None:
+        with mock.patch.object(
+            cooling_pad_hid, "find_cooling_pad_device", return_value=self._info()
+        ), mock.patch.object(
+            cooling_pad_hid,
+            "open_device",
+            side_effect=FileNotFoundError(2, "No such file or directory", "/dev/hidraw7"),
+        ):
+            result = cooling_pad_hid.write_static_color(255, 0, 0)
+
+        self.assertFalse(result["ok"])
+        self.assertIn("hidraw7", str(result["error"]))
 
     def test_watch_tick_defaults_to_actual_fan_reader(self) -> None:
         default = inspect.signature(cooling_pad_hid.run_pad_watch_tick).parameters[

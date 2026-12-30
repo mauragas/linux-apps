@@ -6,6 +6,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
 GUI_PATH = SCRIPT_DIR / "src" / "razer_cooling_pad_gui.py"
@@ -95,6 +96,51 @@ class ClientCommandTests(unittest.TestCase):
         self.assertEqual(payload["exitCode"], 1)
 
 
+class AsyncFetchTests(unittest.TestCase):
+    def test_fetch_status_collects_all_payloads(self) -> None:
+        client, _runner = make_client(
+            [
+                (0, {"ok": True, "present": True}),
+                (0, {"ok": True, "percent": 20}),
+                (0, {"ok": True, "padOff": False, "readings": []}),
+                (0, {"ok": True, "brightnessPercent": 100}),
+            ]
+        )
+
+        payloads = gui.fetch_status(client)
+
+        self.assertEqual(set(payloads), {"probe", "fan", "thermal", "status"})
+        self.assertTrue(all(payload["ok"] for payload in payloads.values()))
+
+    def test_fetch_status_turns_backend_exception_into_error_payload(self) -> None:
+        # Refresh runs on a worker thread; one failing backend call must
+        # not lose the other payloads or crash the callback.
+        client = gui.CoolingPadClient(
+            base_dir=Path("/tmp/razer-cooling-pad"),
+            runner=lambda argv: (_ for _ in ()).throw(RuntimeError("device busy"))
+            if "thermal-status" in argv
+            else subprocess.CompletedProcess(argv, 0, stdout='{"ok": true}', stderr=""),
+        )
+
+        payloads = gui.fetch_status(client)
+
+        self.assertTrue(payloads["probe"]["ok"])
+        self.assertFalse(payloads["thermal"]["ok"])
+        self.assertIn("device busy", str(payloads["thermal"]["error"]))
+        self.assertTrue(payloads["status"]["ok"])
+
+    def test_default_runner_timeout_becomes_error_result(self) -> None:
+        with mock.patch.object(
+            gui.subprocess, "run", side_effect=subprocess.TimeoutExpired(cmd="x", timeout=30)
+        ):
+            completed = gui.default_runner(["python3", "helper.py", "probe"])
+
+        self.assertEqual(completed.returncode, 124)
+        self.assertIn("timed out", completed.stderr)
+        payload = gui.parse_result("probe", completed)
+        self.assertFalse(payload["ok"])
+
+
 class TempWidgetHelperTests(unittest.TestCase):
     def test_bar_fraction_and_level(self) -> None:
         self.assertEqual(gui.bar_fraction(50), 0.5)
@@ -178,6 +224,15 @@ class FormattingTests(unittest.TestCase):
         self.assertEqual(gui.current_color(fan_on, thermal_on), (0, 255, 0))
         self.assertEqual(
             gui.current_color(fan_on, {"padOff": True}), (255, 0, 0)
+        )
+        # A manual color override wins over the red/green state colors.
+        fan_manual_color = {
+            **fan_on,
+            "manualColor": {"red": 0, "green": 0, "blue": 255},
+        }
+        self.assertEqual(gui.current_color(fan_manual_color, thermal_on), (0, 0, 255))
+        self.assertEqual(
+            gui.current_color(fan_manual_color, {"padOff": True}), (0, 0, 255)
         )
         # No daemon: last static color is not knowable (no readback).
         self.assertIsNone(

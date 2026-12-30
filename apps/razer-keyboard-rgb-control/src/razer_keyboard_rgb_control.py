@@ -10,6 +10,7 @@ daemon applies it live, reporting back through the status snapshot in
 from __future__ import annotations
 
 import colorsys
+import math
 import os
 import sys
 
@@ -39,11 +40,20 @@ from selection_state import clamp_byte, clamp_percent  # noqa: E402
 
 APP_ID = "io.github.mauragas.razer-keyboard-rgb-control"
 APP_TITLE = "Razer Keyboard RGB Control"
+
+if __name__ == "__main__":
+    # The Shell docks windows by WM_CLASS, which Gtk derives from the
+    # program name that PyGObject takes from sys.argv[0] when gi is
+    # imported (below). Running as a plain script would leave it as
+    # this file's name, so the window would not match the desktop
+    # entry (and would show a generic icon). Set it before importing gi.
+    sys.argv[0] = APP_ID
 AUTO_REFRESH_SECONDS = 5
 BRIGHTNESS_DEBOUNCE_MS = 350
 DEFAULT_MATRIX_DIMENSIONS = (6, 18)
 
 try:  # GUI toolkit is optional for the (testable) patch logic below.
+    import cairo
     import gi
 
     gi.require_version("Gtk", "4.0")
@@ -167,10 +177,130 @@ def _rgb_from_rgba(rgba):
     }
 
 
+def _rounded_rect_path(cr, x, y, width, height, radius):
+    radius = min(radius, width / 2, height / 2)
+    cr.move_to(x + radius, y)
+    cr.line_to(x + width - radius, y)
+    cr.arc(x + width - radius, y + radius, radius, -math.pi / 2, 0)
+    cr.line_to(x + width, y + height - radius)
+    cr.arc(x + width - radius, y + height - radius, radius, 0, math.pi / 2)
+    cr.line_to(x + radius, y + height)
+    cr.arc(x + radius, y + height - radius, radius, math.pi / 2, math.pi)
+    cr.line_to(x, y + radius)
+    cr.arc(x + radius, y + radius, radius, math.pi, 3 * math.pi / 2)
+    cr.close_path()
+
+
+if HAVE_GUI:
+
+    class EditorKeyboard(Gtk.DrawingArea):
+        """Virtual keyboard drawn at exact preview geometry.
+
+        Gtk.Buttons inside a Gtk.Fixed cannot be used here: their minimum
+        width (label + padding) exceeds the 30px key pitch, so wide labels
+        such as "Backspace" force buttons to overlap their neighbours.
+        Drawing the keys directly keeps every key exactly where the
+        layout puts it; clicks are hit-tested against the same rects.
+        """
+
+        def __init__(self, placed_keys, row_height, on_select):
+            super().__init__()
+            self._keys = placed_keys
+            self._row_height = row_height
+            self._on_select = on_select
+            self._colors = {}
+            self._selected_id = None
+            self._width = max((k["x"] + k["width"] for k in placed_keys), default=0)
+            self._height = max((k["y"] + row_height for k in placed_keys), default=0)
+            self.set_size_request(int(self._width) + 2, int(self._height) + 2)
+            self.set_halign(Gtk.Align.CENTER)
+            self.set_tooltip_text("Click a key to select it for painting")
+            self.set_draw_func(self._draw)
+            gesture = Gtk.GestureClick.new()
+            gesture.connect("pressed", self._on_pressed)
+            self.add_controller(gesture)
+
+        def set_frame(self, colors_by_id, selected_id):
+            self._colors = colors_by_id
+            self._selected_id = selected_id
+            self.queue_draw()
+
+        def _scale(self):
+            allocated = self.get_width()
+            if allocated <= 0 or self._width <= 0:
+                return 1.0
+            return min(1.0, allocated / (self._width + 2))
+
+        def _on_pressed(self, _gesture, _n_press, x, y):
+            scale = self._scale()
+            px, py = x / scale - 1, y / scale - 1
+            for key in reversed(self._keys):
+                if (key["x"] <= px < key["x"] + key["width"]
+                        and key["y"] <= py < key["y"] + self._row_height):
+                    self._on_select(key["id"])
+                    return
+
+        def _draw(self, _area, cr, _width, _height):
+            scale = self._scale()
+            cr.save()
+            cr.translate(1, 1)
+            cr.scale(scale, scale)
+            cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_NORMAL)
+            cr.set_font_size(9)
+            for key in self._keys:
+                color = self._colors.get(key["id"]) or {"red": 0, "green": 0, "blue": 0}
+                red = clamp_byte(color.get("red", 0)) / 255
+                green = clamp_byte(color.get("green", 0)) / 255
+                blue = clamp_byte(color.get("blue", 0)) / 255
+                selected = key["id"] == self._selected_id
+                _rounded_rect_path(cr, key["x"], key["y"], key["width"],
+                                   self._row_height, 8)
+                cr.set_source_rgba(red, green, blue, 1.0)
+                cr.fill_preserve()
+                if selected:
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.98)
+                    cr.set_line_width(2.0)
+                else:
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.18)
+                    cr.set_line_width(1.0)
+                cr.stroke()
+
+                luminance = 0.299 * red + 0.587 * green + 0.114 * blue
+                if luminance >= 0.7:
+                    cr.set_source_rgba(0.07, 0.07, 0.09, 0.98)
+                else:
+                    cr.set_source_rgba(1.0, 1.0, 1.0, 0.98)
+                cr.save()
+                _rounded_rect_path(cr, key["x"], key["y"], key["width"],
+                                   self._row_height, 8)
+                cr.clip()
+                # Fit the label into the key: shrink long text instead of
+                # clipping it, and give arrow glyphs a larger size.
+                font_size = 13.0 if key["label"] in ("↑", "↓", "←", "→") else 9.0
+                cr.set_font_size(font_size)
+                extents = cr.text_extents(key["label"])
+                max_width = key["width"] - 6
+                if extents.width > max_width > 0:
+                    font_size = max(6.0, font_size * max_width / extents.width)
+                    cr.set_font_size(font_size)
+                    extents = cr.text_extents(key["label"])
+                cr.move_to(
+                    key["x"] + (key["width"] - extents.width) / 2 - extents.x_bearing,
+                    key["y"] + self._row_height / 2
+                    - (extents.y_bearing + extents.height / 2),
+                )
+                cr.show_text(key["label"])
+                cr.restore()
+            cr.restore()
+
+else:
+    EditorKeyboard = None  # type: ignore[assignment]
+
+
 # -- window -----------------------------------------------------------------------
 
 
-def build_window():
+def build_window(application=None):
     """Build the GTK window. Caller must have HAVE_GUI checked."""
     cfg, _mtime = config_mod.load_config()
     state = {
@@ -183,7 +313,12 @@ def build_window():
     }
 
     window = Adw.ApplicationWindow(title=APP_TITLE)
+    if application is not None:
+        # Associate before presenting so the X11 surface picks up the
+        # application ID (WM_CLASS) from the start.
+        window.set_application(application)
     window.set_default_size(780, 640)
+    window.set_icon_name(APP_ID)
 
     toolbar = Adw.ToolbarView()
     header_bar = Adw.HeaderBar()
@@ -360,28 +495,23 @@ def build_window():
     content.append(editor_label)
 
     preview = build_keyboard_editor_preview_layout()
-    keyboard_fixed = Gtk.Fixed()
-    keyboard_fixed.set_size_request(
-        int(preview["widthPx"]) + 4, int(preview["heightPx"]) + 4
+    placed_keys = [
+        {
+            "id": placed["keyDef"]["id"],
+            "label": placed["keyDef"]["label"],
+            "x": placed["x"],
+            "y": placed["y"],
+            "width": placed["widthPx"],
+        }
+        for row_layout in preview["rowLayouts"]
+        for placed in row_layout["keys"]
+    ]
+    editor_keyboard = EditorKeyboard(
+        placed_keys,
+        KEYBOARD_EDITOR_ROW_HEIGHT_PX,
+        lambda key_id: _select_editor_key(key_id),
     )
-    editor_holders = {}
-    for row_layout in preview["rowLayouts"]:
-        for placed in row_layout["keys"]:
-            key_def = placed["keyDef"]
-            holder = make_color_button(
-                key_def["label"], {"red": 0, "green": 0, "blue": 0},
-                lambda color, kid=key_def["id"]: _select_editor_key(kid),
-                radius=8,
-            )
-            holder["button"].set_size_request(
-                int(placed["widthPx"]), KEYBOARD_EDITOR_ROW_HEIGHT_PX
-            )
-            holder["button"].add_css_class("rrc-editor-key")
-            editor_holders[key_def["id"]] = holder
-            keyboard_fixed.put(holder["button"], placed["x"], placed["y"])
-    editor_scroll_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-    editor_scroll_box.append(keyboard_fixed)
-    content.append(editor_scroll_box)
+    content.append(editor_keyboard)
 
     editor_hint = Gtk.Label(
         label="Click a key, then paint it with a swatch or the custom color below.",
@@ -444,10 +574,13 @@ def build_window():
             f"Editing {preset['label']} • Selected {selected_label} "
             f"{rgb_to_hex(selected_color['red'], selected_color['green'], selected_color['blue'])}"
         )
-        for key_id, holder in editor_holders.items():
-            key_def = KEYBOARD_EDITOR_KEY_MAP[key_id]
-            color = read_key_color_from_layout(layout, key_def)
-            update_color_button(holder, color, key_id == state["editor_key_id"])
+        editor_keyboard.set_frame(
+            {
+                key_id: read_key_color_from_layout(layout, key_def)
+                for key_id, key_def in KEYBOARD_EDITOR_KEY_MAP.items()
+            },
+            state["editor_key_id"],
+        )
 
     def _select_mode(mode_id, apply=False):
         state["editor_mode_id"] = mode_id
@@ -643,12 +776,17 @@ def main(argv=None):
         )
         return 2
     argv = list(sys.argv if argv is None else argv)
+    # The Shell docks windows by WM_CLASS, which Gtk derives from the
+    # program name (argv[0] would be this script's filename). Present
+    # the application ID instead so the window matches the desktop
+    # entry (and its icon) when launched through the python3 wrapper.
+    if argv:
+        argv[0] = APP_ID
+    GLib.set_prgname(APP_ID)
     app = Adw.Application(application_id=APP_ID)
 
     def on_activate(application):
-        window = build_window()
-        if isinstance(window, Gtk.Window):
-            window.set_application(application)
+        build_window(application)
 
     app.connect("activate", on_activate)
     return app.run(argv)

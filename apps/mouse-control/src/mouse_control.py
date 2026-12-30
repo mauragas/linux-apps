@@ -318,6 +318,9 @@ class MouseMap(Gtk.DrawingArea):
         self.set_draw_func(self._draw)
         # No control is highlighted until one is picked for editing.
         self.selected = None
+        # Control under the pointer, if any: previewed with the same
+        # highlight, before any click (hover only, no cursor change).
+        self.hovered = None
         self.on_select = None
         self._handle = None
         self._rsvg = None
@@ -325,6 +328,11 @@ class MouseMap(Gtk.DrawingArea):
         click = Gtk.GestureClick()
         click.connect("pressed", self._on_click)
         self.add_controller(click)
+        motion = Gtk.EventControllerMotion()
+        motion.connect("motion", self._on_motion)
+        motion.connect("enter", self._on_motion)
+        motion.connect("leave", lambda *_a: self._set_hovered(None))
+        self.add_controller(motion)
 
     def _svg_path(self):
         here = os.path.dirname(os.path.abspath(__file__))
@@ -380,9 +388,25 @@ class MouseMap(Gtk.DrawingArea):
         self.selected = name
         self.queue_draw()
 
+    def _set_hovered(self, name):
+        # Motion fires per pixel; only redraw when the hovered
+        # control actually changes (a redraw re-renders the SVG).
+        if name == self.hovered:
+            return
+        self.hovered = name
+        self.queue_draw()
+
+    def _on_motion(self, _ctrl, x, y):
+        self._set_hovered(self._hit(x, y))
+
     def clear_selection(self):
-        if self.selected is not None:
+        # Also drop the hover preview: this runs when the modal
+        # editor closes (and on click-away), when no motion events
+        # reach the map, so a retained hover could stick stale
+        # until the next movement. The next motion re-previews.
+        if self.selected is not None or self.hovered is not None:
             self.selected = None
+            self.hovered = None
             self.queue_draw()
 
     def _rr(self, ctx, x, y, w, h, r):
@@ -450,7 +474,12 @@ class MouseMap(Gtk.DrawingArea):
         return surf
 
     def _draw_highlight(self, ctx, w, h, s, dx, dy):
-        entry = self.HIGHLIGHT_RECTS.get(self.selected)
+        # Hover previews the control under the pointer with the same
+        # highlight a click would show; when not hovering anything,
+        # fall back to the selected (being-edited) control. Drawn
+        # once even when hovered == selected.
+        name = self.hovered if self.hovered is not None else self.selected
+        entry = self.HIGHLIGHT_RECTS.get(name)
         if not entry:
             return
         rx, ry, rw, rh, radius = entry

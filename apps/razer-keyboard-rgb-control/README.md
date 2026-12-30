@@ -11,7 +11,11 @@ Two pieces, one install:
   only process talking to OpenRazer over D-Bus. It watches
   `~/.config/razer-keyboard-rgb-control/config.json` and applies changes
   live, reapplies the saved preset whenever the keyboard appears
-  (boot/login/reconnect), turns the lights off on shutdown, and restarts
+  (boot/login/reconnect), turns the lights off while the session is
+  locked or the system suspends/shuts down (back on at unlock, on
+  resume, and when you wake a blanked lock screen — so they are lit at
+  the password prompt — and off again if you do not log in before the
+  screen blanks), and restarts
   `openrazer-daemon` if the keyboard is present on USB but missing from
   the session bus. It writes a status snapshot every change (and every
   10s) to `~/.local/state/razer-keyboard-rgb-control/status.json`.
@@ -100,8 +104,8 @@ loginctl show-user "$USER" -p Linger   # should print Linger=yes
 Launch **Razer Keyboard RGB Control** from the app grid (or run
 `razer-keyboard-rgb-control`). Every control takes effect as soon as the
 daemon sees the new config — there is nothing to restart. Quitting the
-window does not stop the daemon, so reconnect restore and
-shutdown lights-off keep working.
+window does not stop the daemon, so reconnect restore and the
+lock/suspend lights-off (with restore on unlock/resume) keep working.
 
 Config format (`~/.config/razer-keyboard-rgb-control/config.json`):
 
@@ -166,7 +170,7 @@ kept; delete them to reset to defaults on next install.
 ## File overview
 
 - `src/openrazer.py` — OpenRazer D-Bus client (discovery, effects, custom matrix, USB presence)
-- `src/razer_keyboard_rgb_controld.py` — daemon: config watch, restore-on-connect, USB recovery, shutdown-off, status snapshot, `--probe`
+- `src/razer_keyboard_rgb_controld.py` — daemon: config watch, restore-on-connect, USB recovery, lock/suspend lights-off with unlock/resume restore, status snapshot, `--probe`
 - `src/razer_keyboard_rgb_control.py` — GTK4 settings window
 - `src/config.py` — JSON config (atomic writes) + status snapshot IO
 - `src/presets.py`, `src/selection_state.py`, `src/matrix_layout.py`, `src/keyboard_layout.py`, `src/color_utils.py`, `src/lighting_restore.py`, `src/backend_state.py` — presets, selection state, matrix/keyboard layout and lighting-resolution logic

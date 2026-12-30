@@ -220,6 +220,177 @@ class TestLateKeyboardRecovery(ControllerTestCase):
         self.assertEqual(client.restart_count, 0)
 
 
+class TestLockUnlockResume(ControllerTestCase):
+    def setUp(self):
+        super().setUp()
+        self.client = FakeClient(make_state(make_keyboard()))
+        self.controller = self.make_controller(self.client)
+        self.controller.refresh_backend()
+        self.controller.maybe_restore()
+        self.client.calls.clear()
+
+    def test_lock_turns_lights_off(self):
+        self.controller.on_session_lock()
+        self.assertTrue(self.controller.session_locked)
+        self.assertEqual(self.client.calls, [("apply_none", "kb-1")])
+
+    def test_unlock_restores_saved_preset(self):
+        self.controller.on_session_lock()
+        self.client.calls.clear()
+        self.assertIsNone(self.controller.on_session_unlock())
+        self.assertFalse(self.controller.session_locked)
+        self.assertIn(("apply_static", "kb-1", 0, 255, 0), self.client.calls)
+        self.assertIn(("set_brightness", "kb-1", 100), self.client.calls)
+
+    def test_resume_restores_while_still_locked(self):
+        # Suspend -> off; resume (user at the password prompt, session
+        # still locked) -> lights back on without unlocking the session.
+        self.assertIsNone(self.controller.on_prepare_for_shutdown(True))
+        self.assertEqual(self.client.calls, [("apply_none", "kb-1")])
+        self.controller.on_session_lock()
+        self.client.calls.clear()
+        self.assertIsNone(self.controller.on_prepare_for_shutdown(False))
+        self.assertTrue(self.controller.session_locked)
+        self.assertIn(("apply_static", "kb-1", 0, 255, 0), self.client.calls)
+
+    def test_idle_hint_wake_restores_while_locked(self):
+        # User wakes the blanked lock screen (display on, password
+        # prompt): session becomes active again (IdleHint false) while
+        # still locked -> lights back on. Going idle again -> off.
+        self.controller.on_session_lock()
+        self.client.calls.clear()
+        self.assertIsNone(self.controller.on_session_idle_hint(False))
+        self.assertTrue(self.controller.session_locked)
+        self.assertIn(("apply_static", "kb-1", 0, 255, 0), self.client.calls)
+        self.client.calls.clear()
+        self.assertIsNone(self.controller.on_session_idle_hint(True))
+        self.assertEqual(self.client.calls, [("apply_none", "kb-1")])
+
+    def test_idle_hint_applies_while_unlocked(self):
+        # The shell's lock path may never emit login1 Lock (only a later
+        # Unlock), so blank/wake must work from IdleHint alone: going
+        # idle turns lights off, becoming active restores them, without
+        # any lock state involved.
+        self.assertIsNone(self.controller.on_session_idle_hint(True))
+        self.assertEqual(self.client.calls, [("apply_none", "kb-1")])
+        self.client.calls.clear()
+        self.assertIsNone(self.controller.on_session_idle_hint(False))
+        self.assertIn(("apply_static", "kb-1", 0, 255, 0), self.client.calls)
+
+    def test_queued_restore_waits_while_locked(self):
+        # A keyboard (re)appearing while locked must not light up; the
+        # pending restore applies at unlock instead.
+        self.controller.on_session_lock()
+        self.client.state = make_state(make_keyboard(serial="kb-2"))
+        self.controller.refresh_backend()
+        self.assertTrue(self.controller.restore_pending)
+        self.client.calls.clear()
+        self.assertIsNone(self.controller.maybe_restore())
+        self.assertEqual(self.client.calls, [])
+        self.assertIsNone(self.controller.on_session_unlock())
+        self.assertIn(("apply_static", "kb-2", 0, 255, 0), self.client.calls)
+
+    def test_wake_deadline_turns_off_at_lock_screen(self):
+        clock = [1000.0]
+        client = FakeClient(make_state(make_keyboard()))
+        controller = Controller(
+            client, config_path=self.config_path,
+            status_path=self.status_path, now_fn=lambda: clock[0],
+            idle_delay_seconds=60,
+        )
+        config_mod.save_config(controller.config, self.config_path)
+        controller.refresh_backend()
+        controller.maybe_restore()
+
+        # Wake at the lock screen: lights on, deadline armed.
+        controller.on_session_lock()
+        client.calls.clear()
+        self.assertIsNone(controller.on_session_idle_hint(False))
+        self.assertIn(("apply_static", "kb-1", 0, 255, 0), client.calls)
+        self.assertEqual(controller.prompt_wake_deadline, 1060.0)
+
+        # Before the deadline: nothing happens.
+        client.calls.clear()
+        clock[0] = 1059.0
+        self.assertFalse(controller.check_prompt_wake_deadline(screensaver_active=True))
+        self.assertEqual(client.calls, [])
+
+        # At the deadline, still at the (now blank) lock screen: off.
+        clock[0] = 1060.0
+        self.assertTrue(controller.check_prompt_wake_deadline(screensaver_active=True))
+        self.assertEqual(client.calls, [("apply_none", "kb-1")])
+        self.assertIsNone(controller.prompt_wake_deadline)
+
+    def test_wake_deadline_dropped_when_unlocked(self):
+        clock = [1000.0]
+        client = FakeClient(make_state(make_keyboard()))
+        controller = Controller(
+            client, config_path=self.config_path,
+            status_path=self.status_path, now_fn=lambda: clock[0],
+            idle_delay_seconds=60,
+        )
+        config_mod.save_config(controller.config, self.config_path)
+        controller.refresh_backend()
+        controller.maybe_restore()
+        controller.on_session_idle_hint(False)
+        self.assertIsNotNone(controller.prompt_wake_deadline)
+        client.calls.clear()
+        clock[0] = 2000.0
+        # Screensaver inactive (user on the desktop): lights untouched.
+        self.assertFalse(controller.check_prompt_wake_deadline(screensaver_active=False))
+        self.assertEqual(client.calls, [])
+        self.assertIsNone(controller.prompt_wake_deadline)
+
+    def test_screensaver_wake_restores_after_deadline_off(self):
+        # Second wake at the lock prompt: no IdleHint transition fires
+        # (already false), but ScreenSaver WakeUpScreen does -> restore
+        # again and re-arm the deadline for another cycle.
+        clock = [1000.0]
+        client = FakeClient(make_state(make_keyboard()))
+        controller = Controller(
+            client, config_path=self.config_path,
+            status_path=self.status_path, now_fn=lambda: clock[0],
+            idle_delay_seconds=60,
+        )
+        config_mod.save_config(controller.config, self.config_path)
+        controller.refresh_backend()
+        controller.maybe_restore()
+        controller.on_session_lock()
+        controller.on_screensaver_wake()
+        clock[0] = 1060.0
+        self.assertTrue(controller.check_prompt_wake_deadline(screensaver_active=True))
+        client.calls.clear()
+        clock[0] = 1200.0
+        self.assertIsNone(controller.on_screensaver_wake())
+        self.assertIn(("apply_static", "kb-1", 0, 255, 0), client.calls)
+        self.assertEqual(controller.prompt_wake_deadline, 1260.0)
+
+    def test_power_save_transitions_drive_lights(self):
+        # Mutter PowerSaveMode: 0 = display on, non-zero = blanked.
+        # It transitions on every blank/wake at the lock prompt,
+        # including wakes after the first, when no other signal fires.
+        self.assertIsNone(self.controller.on_display_power_save_mode(0))
+        self.assertEqual(self.client.calls, [])
+        self.assertIsNone(self.controller.on_display_power_save_mode(3))
+        self.assertEqual(self.client.calls, [("apply_none", "kb-1")])
+        self.client.calls.clear()
+        self.assertIsNone(self.controller.on_display_power_save_mode(3))
+        self.assertEqual(self.client.calls, [])
+        self.assertIsNone(self.controller.on_display_power_save_mode(0))
+        self.assertIn(("apply_static", "kb-1", 0, 255, 0), self.client.calls)
+
+    def test_lock_without_keyboard_is_safe(self):
+        client = FakeClient(make_state())
+        controller = self.make_controller(client)
+        controller.refresh_backend()
+        controller.on_session_lock()
+        self.assertTrue(controller.session_locked)
+        self.assertEqual(client.calls, [])
+        # Unlock with no keyboard queues nothing and does not raise.
+        self.assertIsNone(controller.on_session_unlock())
+        self.assertFalse(controller.session_locked)
+
+
 class TestStatusSnapshot(ControllerTestCase):
     def test_payload_contents(self):
         keyboard = make_keyboard()

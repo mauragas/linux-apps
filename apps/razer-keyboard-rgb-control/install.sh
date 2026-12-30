@@ -144,8 +144,12 @@ else
 fi
 
 systemctl --user daemon-reload
-systemctl --user enable --now "$SERVICE_NAME" || \
-    echo "warning: could not enable the user service (see journalctl --user -u razer-keyboard-rgb-controld)"
+# Enable and restart (not just enable --now): a plain enable is a no-op
+# for an already-running service, which would keep the old daemon code
+# loaded after a reinstall.
+systemctl --user enable "$SERVICE_NAME" >/dev/null 2>&1 || true
+systemctl --user restart "$SERVICE_NAME" || \
+    echo "warning: could not start the user service (see journalctl --user -u razer-keyboard-rgb-controld)"
 
 echo ""
 echo "Installed to $PREFIX."

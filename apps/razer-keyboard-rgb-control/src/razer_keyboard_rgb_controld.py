@@ -2,7 +2,9 @@
 """razer-keyboard-rgb-controld: daemon applying the saved RGB preset.
 
 Owns all OpenRazer D-Bus traffic. The GUI only rewrites config.json; this
-daemon watches it and applies changes live, reapplies the saved lighting
+daemon watches it and applies changes live (following the default file's
+`config_path` pointer to a custom config file when one is set),
+reapplies the saved lighting
 whenever the keyboard (re)appears, recovers a keyboard that is present on
 USB but missing from the session bus by restarting openrazer-daemon, turns
 the lights off while the session is locked or the system suspends/shuts
@@ -75,9 +77,17 @@ class Controller:
 
     def __init__(self, client, config_path=None, status_path=None,
                  now_fn=time.monotonic, config_data=None,
-                 idle_delay_seconds=0):
+                 idle_delay_seconds=0, config_override=None):
         self.client = client
-        self.config_path = config_path or config_mod.CONFIG_PATH
+        # config_path is the *default* (bootstrap) file, which may carry a
+        # `config_path` pointer to the file actually holding settings;
+        # config_override (--config) pins that file instead. The pointer
+        # is re-resolved on every reload, so switching files in the GUI
+        # needs no daemon restart (see config.effective_config_path).
+        self._config_override = config_override
+        self._default_config_path = config_path or config_mod.CONFIG_PATH
+        self.config_path = config_mod.effective_config_path(
+            self._default_config_path, override=config_override)
         self.status_path = status_path or config_mod.STATUS_PATH
         self._now = now_fn
         self.config = config_data if config_data is not None else config_mod.default_config()
@@ -114,23 +124,43 @@ class Controller:
         return self.backend_state.get("keyboard")
 
     def reload_config(self):
-        """Re-read the config file. Returns True when it changed (and was
-        applied if a keyboard is present). An unreadable file keeps the
-        last-good config and records the error."""
+        """Re-read the effective config file (re-resolving the default
+        file's `config_path` pointer first, so a file switch in the GUI
+        is followed live). Returns True when the settings changed (and
+        were applied if a keyboard is present). An unreadable/missing
+        effective file keeps the last-good config and records the error;
+        `config_path` still tracks the attempted file so the wiring can
+        watch it and pick the file up once it is fixed/created."""
+        new_path = config_mod.effective_config_path(
+            self._default_config_path, override=self._config_override)
         try:
-            new_config = config_mod.read_config_file(self.config_path)
+            new_config = config_mod.read_config_file(new_path)
         except (OSError, ValueError) as error:
+            self.config_path = new_path
             self.last_error = f"Config file is unreadable: {error}"
             log.warning(self.last_error)
             self.write_status()
             return False
         changed = new_config != self.config
         self.config = new_config
+        self.config_path = new_path
         self.last_error = None
         if changed:
             self.apply_current_config()
         self.write_status()
         return changed
+
+    def sync_effective_path(self):
+        """Reload only when the pointer now resolves to a different file
+        than the one tracked. Periodic-poll backstop for the file
+        monitors (e.g. the pointed-at file appearing after a hand edit).
+        Returns True when a reload was triggered."""
+        new_path = config_mod.effective_config_path(
+            self._default_config_path, override=self._config_override)
+        if new_path == self.config_path:
+            return False
+        self.reload_config()
+        return True
 
     # -- backend discovery / restore -----------------------------------------
 
@@ -168,6 +198,16 @@ class Controller:
             return
         self.selection["selectedBrightnessPercent"] = percent
         self.selection["selectedBrightnessId"] = f"brightness-{percent}"
+        # Never overwrite an existing-but-unreadable effective file (the
+        # GUI's blocked mode works from built-in storage meanwhile); a
+        # merely missing file is seeded by the save as before.
+        exists, valid, _error = config_mod.probe_config_file(self.config_path)
+        if exists and not valid:
+            log.warning(
+                "Skipping brightness sync: config file %s is unreadable",
+                self.config_path,
+            )
+            return
         try:
             config_mod.save_config(self.config, self.config_path)
         except OSError as error:
@@ -497,10 +537,9 @@ def run_daemon(config_path=None):
     from gi.repository import Gio, GLib
 
     client = OpenRazerClient()
-    effective_path = config_path or config_mod.CONFIG_PATH
-    seeded, _mtime = config_mod.ensure_config(
-        None if config_path is None else effective_path
-    )
+    # ensure_config(None) seeds the pointer-indirected effective file;
+    # an explicit --config seeds just that file.
+    seeded, _mtime = config_mod.ensure_config(config_path)
     def _desktop_idle_delay_seconds():
         # org.gnome.desktop.session idle-delay (uint32 seconds). Used
         # for the lock-prompt wake deadline. A configured 0 still blanks
@@ -516,7 +555,8 @@ def run_daemon(config_path=None):
         return value if value > 0 else 60
 
     controller = Controller(
-        client, config_path=effective_path, config_data=seeded,
+        client, config_path=config_mod.CONFIG_PATH,
+        config_override=config_path, config_data=seeded,
         idle_delay_seconds=_desktop_idle_delay_seconds(),
     )
 
@@ -558,10 +598,23 @@ def run_daemon(config_path=None):
 
         refresh_id["id"] = GLib.timeout_add(delay_ms, _refresh)
 
-    # Config file watching.
-    monitor = Gio.File.new_for_path(effective_path).monitor_file(
-        Gio.FileMonitorFlags.NONE, None
-    )
+    # Config file watching: watch both the default file (the GUI rewrites
+    # it when the `config_path` pointer switches) and the effective file
+    # holding the settings, and re-watch when the pointer moves.
+    watched_monitors = {}
+
+    def _rewatch_config_files():
+        wanted = {controller._default_config_path, controller.config_path}
+        for path in list(watched_monitors):
+            if path not in wanted:
+                watched_monitors.pop(path).cancel()
+        for path in wanted:
+            if path not in watched_monitors:
+                monitor = Gio.File.new_for_path(path).monitor_file(
+                    Gio.FileMonitorFlags.NONE, None
+                )
+                monitor.connect("changed", _on_config_changed)
+                watched_monitors[path] = monitor
 
     def _on_config_changed(*_args):
         if config_id["id"] is not None:
@@ -570,11 +623,12 @@ def run_daemon(config_path=None):
         def _reload():
             config_id["id"] = None
             controller.reload_config()
+            _rewatch_config_files()
             return GLib.SOURCE_REMOVE
 
         config_id["id"] = GLib.timeout_add(CONFIG_DEBOUNCE_MS, _reload)
 
-    monitor.connect("changed", _on_config_changed)
+    _rewatch_config_files()
 
     # OpenRazer hotplug signals.
     def _on_openrazer_signal(_conn, _sender, _path, _iface, _signal, _params, _user_data):
@@ -824,6 +878,10 @@ def run_daemon(config_path=None):
     _last_power_save_mode = {"value": None}
 
     def _poll_prompt_wake_deadline():
+        # Backstop for the file monitors: follow a pointer switch (or a
+        # pointed-at file appearing) even if a monitor event was missed.
+        if controller.sync_effective_path():
+            _rewatch_config_files()
         deadline = controller.prompt_wake_deadline
         if deadline is not None and time.monotonic() >= deadline:
             if controller.check_prompt_wake_deadline(
@@ -862,7 +920,7 @@ def run_daemon(config_path=None):
     )
 
     refresh_and_restore()
-    log.info("razer-keyboard-rgb-controld running (config: %s)", effective_path)
+    log.info("razer-keyboard-rgb-controld running (config: %s)", controller.config_path)
     GLib.MainLoop().run()
     return 0
 
@@ -878,7 +936,8 @@ def main(argv=None):
     )
     parser.add_argument(
         "--config", metavar="PATH",
-        help="Config file to watch (default: ~/.config/razer-keyboard-rgb-control/config.json).",
+        help="Config file to watch (default: the config_path pointer in "
+             "~/.config/razer-keyboard-rgb-control/config.json, else that file).",
     )
     parser.add_argument(
         "--verbose", action="store_true", help="Enable debug logging."

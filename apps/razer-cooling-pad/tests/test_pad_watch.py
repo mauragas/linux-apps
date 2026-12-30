@@ -15,7 +15,8 @@ from unittest import mock
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
 HELPER_PATH = SCRIPT_DIR / "src" / "cooling-pad-hid.py"
 MODULE_SPEC = importlib.util.spec_from_file_location("cooling_pad_hid", HELPER_PATH)
-assert MODULE_SPEC is not None and MODULE_SPEC.loader is not None
+assert MODULE_SPEC is not None
+assert MODULE_SPEC.loader is not None
 cooling_pad_hid = importlib.util.module_from_spec(MODULE_SPEC)
 sys.modules[MODULE_SPEC.name] = cooling_pad_hid
 MODULE_SPEC.loader.exec_module(cooling_pad_hid)

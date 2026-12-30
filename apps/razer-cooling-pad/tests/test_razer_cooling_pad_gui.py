@@ -15,7 +15,8 @@ GUI_PATH = SCRIPT_DIR / "src" / "razer_cooling_pad_gui.py"
 MODULE_SPEC = importlib.util.spec_from_file_location(
     "razer_cooling_pad_gui", GUI_PATH
 )
-assert MODULE_SPEC is not None and MODULE_SPEC.loader is not None
+assert MODULE_SPEC is not None
+assert MODULE_SPEC.loader is not None
 gui = importlib.util.module_from_spec(MODULE_SPEC)
 sys.modules[MODULE_SPEC.name] = gui
 MODULE_SPEC.loader.exec_module(gui)

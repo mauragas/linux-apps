@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import fcntl
 from dataclasses import dataclass
@@ -250,8 +251,32 @@ def usb_permission_hint() -> str:
     )
 
 
+def _private_fallback_runtime_dir() -> Path:
+    """Per-user 0700 directory under the system temp dir.
+
+    The temp dir itself is publicly writable, so the keepalive pid/state
+    files must not live in it directly: another local user could
+    pre-create or symlink those predictable names, and the pid/state
+    writes follow symlinks. Refuse a pre-created path that is a symlink
+    or owned by someone else instead of writing through it.
+    """
+    candidate = Path(tempfile.gettempdir()) / f"razer-cooling-pad-{os.getuid()}"
+    candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if (
+        candidate.is_symlink()
+        or not candidate.is_dir()
+        or candidate.lstat().st_uid != os.getuid()
+    ):
+        raise RuntimeError(f"Refusing to use unsafe runtime directory: {candidate}")
+    candidate.chmod(0o700)
+    return candidate
+
+
 def runtime_dir() -> Path:
-    return Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    configured = os.environ.get("XDG_RUNTIME_DIR")
+    if configured:
+        return Path(configured)
+    return _private_fallback_runtime_dir()
 
 
 def fan_keepalive_pid_path() -> Path:
@@ -479,6 +504,21 @@ def read_keepalive_color(state: dict[str, object] | None) -> tuple[int, int, int
     return normalize_keepalive_color(state.get("color"))
 
 
+def _non_empty_string(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _usb_device_path_from_candidates(candidates: object) -> str | None:
+    if not isinstance(candidates, list):
+        return None
+    for candidate in candidates:
+        if isinstance(candidate, dict):
+            usb_path = _non_empty_string(candidate.get("usbDevicePath"))
+            if usb_path is not None:
+                return usb_path
+    return None
+
+
 def get_keepalive_device_identity(info: dict[str, object]) -> str | None:
     # Prefer the stable USB device path: hidraw names flap on every
     # fan-write rebind (hidraw7 <-> hidraw8 <-> hidraw11), and treating
@@ -486,21 +526,17 @@ def get_keepalive_device_identity(info: dict[str, object]) -> str | None:
     # the watcher rewrote green (red/green switching). find_cooling_pad_
     # device() carries usbDevicePath only inside candidates, not at the
     # top level, so look there too -- all candidates are the same pad.
-    usb_path = info.get("usbDevicePath")
-    if isinstance(usb_path, str) and usb_path:
+    usb_path = _non_empty_string(info.get("usbDevicePath"))
+    if usb_path is not None:
         return usb_path
 
-    candidates = info.get("candidates")
-    if isinstance(candidates, list):
-        for candidate in candidates:
-            if isinstance(candidate, dict):
-                candidate_usb_path = candidate.get("usbDevicePath")
-                if isinstance(candidate_usb_path, str) and candidate_usb_path:
-                    return candidate_usb_path
+    candidate_usb_path = _usb_device_path_from_candidates(info.get("candidates"))
+    if candidate_usb_path is not None:
+        return candidate_usb_path
 
     for key in ("hidrawPath", "hidrawName"):
-        value = info.get(key)
-        if isinstance(value, str) and value:
+        value = _non_empty_string(info.get(key))
+        if value is not None:
             return value
 
     return None
@@ -969,6 +1005,54 @@ def _nvme_friendly_label(entry: Path, fallback_index: int) -> str:
     return f"nvme{fallback_index}"
 
 
+_HWMON_KIND_DRIVERS = (
+    ("ssd", SSD_HWMON_DRIVERS),
+    ("cpu", CPU_HWMON_DRIVERS),
+    ("gpu", GPU_HWMON_DRIVERS),
+)
+
+
+def _hwmon_kind(driver: str) -> str | None:
+    for kind, drivers in _HWMON_KIND_DRIVERS:
+        if driver in drivers:
+            return kind
+    return None
+
+
+def _choose_hwmon_temp(
+    kind: str, temps: list[tuple[int, str, float]]
+) -> tuple[int, str, float]:
+    if kind == "cpu":
+        preferred = next(
+            (temp for temp in temps if temp[1] == "Tctl" or "Package" in temp[1]),
+            None,
+        )
+    else:
+        preferred = next((temp for temp in temps if temp[1] == "edge"), None)
+    if preferred is not None:
+        return preferred
+    return max(temps, key=lambda temp: temp[2])
+
+
+def _hwmon_reading(
+    entry: Path,
+    kind: str,
+    temps: list[tuple[int, str, float]],
+    ssd_index: int,
+) -> tuple[ThermalReading | None, int]:
+    if kind != "ssd":
+        chosen = _choose_hwmon_temp(kind, temps)
+        return ThermalReading(kind, chosen[1] or kind.upper(), chosen[2]), ssd_index
+
+    composite = next((temp for temp in temps if temp[0] == 1), None)
+    if composite is None:
+        return None, ssd_index
+    reading = ThermalReading(
+        kind, _nvme_friendly_label(entry, ssd_index), composite[2]
+    )
+    return reading, ssd_index + 1
+
+
 def read_hwmon_temperatures(
     root: Path = Path("/sys/class/hwmon"),
 ) -> list[ThermalReading]:
@@ -983,40 +1067,15 @@ def read_hwmon_temperatures(
         driver = read_text(entry / "name")
         if driver is None:
             continue
-
-        if driver in SSD_HWMON_DRIVERS:
-            kind = "ssd"
-        elif driver in CPU_HWMON_DRIVERS:
-            kind = "cpu"
-        elif driver in GPU_HWMON_DRIVERS:
-            kind = "gpu"
-        else:
+        kind = _hwmon_kind(driver)
+        if kind is None:
             continue
-
         temps = _read_hwmon_temps(entry)
         if not temps:
             continue
-
-        if kind == "ssd":
-            composite = next((temp for temp in temps if temp[0] == 1), None)
-            if composite is None:
-                continue
-            readings.append(
-                ThermalReading(kind, _nvme_friendly_label(entry, ssd_index), composite[2])
-            )
-            ssd_index += 1
-            continue
-
-        if kind == "cpu":
-            chosen = next(
-                (temp for temp in temps if temp[1] == "Tctl" or "Package" in temp[1]),
-                None,
-            )
-        else:
-            chosen = next((temp for temp in temps if temp[1] == "edge"), None)
-        if chosen is None:
-            chosen = max(temps, key=lambda temp: temp[2])
-        readings.append(ThermalReading(kind, chosen[1] or kind.upper(), chosen[2]))
+        reading, ssd_index = _hwmon_reading(entry, kind, temps, ssd_index)
+        if reading is not None:
+            readings.append(reading)
 
     kind_order = {"cpu": 0, "gpu": 1, "ssd": 2}
     return sorted(readings, key=lambda reading: (kind_order[reading.kind], reading.label))
@@ -1207,6 +1266,113 @@ def is_pad_off(info: dict[str, object], fan_status: dict[str, object]) -> bool:
     )
 
 
+def _resolve_off_notification_timing(
+    off_grace_seconds: int | None,
+    off_notification_count: int | None,
+    off_notification_repeat_seconds: int | None,
+) -> tuple[int, int, int]:
+    """(grace, count, repeat); explicit settings win over the constants."""
+    grace_seconds = (
+        OFF_GRACE_SECONDS if off_grace_seconds is None else max(0, off_grace_seconds)
+    )
+    count_setting = (
+        OFF_NOTIFICATION_COUNT
+        if off_notification_count is None
+        else off_notification_count
+    )
+    repeat_seconds = (
+        OFF_NOTIFICATION_REPEAT_SECONDS
+        if off_notification_repeat_seconds is None
+        else max(0, off_notification_repeat_seconds)
+    )
+    return grace_seconds, count_setting, repeat_seconds
+
+
+def _log_no_sensors_once(state: PadWatchState) -> None:
+    if state.no_sensors_logged:
+        return
+    _watch_log("no temperature sensors readable; overheating alerts unavailable.")
+    state.no_sensors_logged = True
+
+
+def _initial_repeat_due(state: PadWatchState, now: float, repeat_seconds: int) -> bool:
+    # The first send of an episode is due as soon as the grace delay has
+    # passed (checked by the caller); repeats are due on the schedule.
+    if state.initial_count == 0:
+        return True
+    return (
+        state.last_initial_at is None
+        or now - state.last_initial_at >= repeat_seconds
+    )
+
+
+def _send_initial_off_notification(
+    state: PadWatchState,
+    *,
+    now: float,
+    readings: Sequence[ThermalReading],
+    notifier: Notifier,
+) -> None:
+    snapshot = format_temperature_snapshot(readings)
+    body = "Turn on the Razer cooling pad."
+    if snapshot:
+        body = f"{body} {snapshot}"
+    else:
+        body = f"{body} No temperature sensors are readable."
+    # Fresh notification per repeat (no replace_id): a repeat must
+    # pop up again even if the previous copy was already seen or
+    # dismissed. Overheat alerts below still replace the latest id.
+    notification_id = notifier(
+        "Cooling pad is off",
+        body,
+        "normal",
+        INITIAL_NOTIFICATION_EXPIRE_MS,
+        None,
+    )
+    if notification_id is not None:
+        state.initial_notified = True
+        state.initial_count += 1
+        state.last_initial_at = now
+        state.notification_id = notification_id
+        if not readings:
+            _log_no_sensors_once(state)
+    # On failure neither count nor schedule advance: the next tick
+    # retries (e.g. until the desktop notification service is up).
+
+
+def _maybe_send_overheat_notification(
+    state: PadWatchState,
+    *,
+    now: float,
+    readings: Sequence[ThermalReading],
+    notifier: Notifier,
+) -> None:
+    if not readings:
+        _log_no_sensors_once(state)
+        return
+
+    offenders = [reading for reading in readings if reading_exceeds_threshold(reading)]
+    if not offenders:
+        return
+
+    if (
+        state.last_overheat_at is not None
+        and now - state.last_overheat_at < OVERHEAT_REPEAT_SECONDS
+    ):
+        return
+
+    notification_id = notifier(
+        "Cooling pad off — overheating",
+        f"{format_overheating_readings(offenders)}. Turn on the cooling pad.",
+        "critical",
+        OVERHEAT_NOTIFICATION_EXPIRE_MS,
+        state.notification_id,
+    )
+    if notification_id is not None:
+        state.notification_id = notification_id
+        state.last_overheat_at = now
+
+
 def evaluate_pad_watch(
     state: PadWatchState,
     *,
@@ -1220,12 +1386,8 @@ def evaluate_pad_watch(
 ) -> PadWatchState:
     # Explicit settings (resolved from config file + environment by the
     # watch tick) win; otherwise fall back to the import-time constants.
-    grace_seconds = OFF_GRACE_SECONDS if off_grace_seconds is None else max(0, off_grace_seconds)
-    count_setting = OFF_NOTIFICATION_COUNT if off_notification_count is None else off_notification_count
-    repeat_seconds = (
-        OFF_NOTIFICATION_REPEAT_SECONDS
-        if off_notification_repeat_seconds is None
-        else max(0, off_notification_repeat_seconds)
+    grace_seconds, count_setting, repeat_seconds = _resolve_off_notification_timing(
+        off_grace_seconds, off_notification_count, off_notification_repeat_seconds
     )
     if not off:
         state.reset()
@@ -1235,77 +1397,23 @@ def evaluate_pad_watch(
         state.off_since = now
         return state
 
-    initial_target = max(1, count_setting)
-    if state.initial_count < initial_target:
+    if state.initial_count < max(1, count_setting):
         if state.initial_count == 0:
             # Delay before the first send of an episode: after login this
             # lets the desktop settle and gives time to power the pad on.
             if now - state.off_since < grace_seconds:
                 return state
-            repeat_due = True
-        else:
-            repeat_due = (
-                state.last_initial_at is None
-                or now - state.last_initial_at >= repeat_seconds
+        if _initial_repeat_due(state, now, repeat_seconds):
+            _send_initial_off_notification(
+                state, now=now, readings=readings, notifier=notifier
             )
-
-        if repeat_due:
-            snapshot = format_temperature_snapshot(readings)
-            body = "Turn on the Razer cooling pad."
-            if snapshot:
-                body = f"{body} {snapshot}"
-            else:
-                body = f"{body} No temperature sensors are readable."
-            # Fresh notification per repeat (no replace_id): a repeat must
-            # pop up again even if the previous copy was already seen or
-            # dismissed. Overheat alerts below still replace the latest id.
-            notification_id = notifier(
-                "Cooling pad is off",
-                body,
-                "normal",
-                INITIAL_NOTIFICATION_EXPIRE_MS,
-                None,
-            )
-            if notification_id is not None:
-                state.initial_notified = True
-                state.initial_count += 1
-                state.last_initial_at = now
-                state.notification_id = notification_id
-                if not readings and not state.no_sensors_logged:
-                    _watch_log("no temperature sensors readable; overheating alerts unavailable.")
-                    state.no_sensors_logged = True
-            # On failure neither count nor schedule advance: the next tick
-            # retries (e.g. until the desktop notification service is up).
             return state
         # Repeat not due yet: fall through so overheating alerts are not
         # delayed until the repeat schedule is exhausted.
 
-    if not readings:
-        if not state.no_sensors_logged:
-            _watch_log("no temperature sensors readable; overheating alerts unavailable.")
-            state.no_sensors_logged = True
-        return state
-
-    offenders = [reading for reading in readings if reading_exceeds_threshold(reading)]
-    if not offenders:
-        return state
-
-    if (
-        state.last_overheat_at is not None
-        and now - state.last_overheat_at < OVERHEAT_REPEAT_SECONDS
-    ):
-        return state
-
-    notification_id = notifier(
-        "Cooling pad off — overheating",
-        f"{format_overheating_readings(offenders)}. Turn on the cooling pad.",
-        "critical",
-        OVERHEAT_NOTIFICATION_EXPIRE_MS,
-        state.notification_id,
+    _maybe_send_overheat_notification(
+        state, now=now, readings=readings, notifier=notifier
     )
-    if notification_id is not None:
-        state.notification_id = notification_id
-        state.last_overheat_at = now
     return state
 
 
@@ -1342,7 +1450,12 @@ def apply_watch_color(
     # A manual set-static-color override sticks until cleared on
     # daemon/profile start and is always driven static; otherwise mirror
     # the fan state: breathing red while off, static green while running.
-    desired = manual_color if manual_color is not None else (PAD_OFF_RGB if off else PAD_ON_RGB)
+    if manual_color is not None:
+        desired = manual_color
+    elif off:
+        desired = PAD_OFF_RGB
+    else:
+        desired = PAD_ON_RGB
     desired_effect = (
         WATCH_EFFECT_BREATHING
         if manual_color is None and off
@@ -1360,6 +1473,64 @@ def apply_watch_color(
     state.applied_effect = desired_effect
 
 
+def _tick_throttled(state: PadWatchState, current: float) -> bool:
+    return (
+        state.last_check_at is not None
+        and current - state.last_check_at < WATCH_POLL_SECONDS
+    )
+
+
+def _desired_watch_fan_percent(
+    state: PadWatchState,
+    present: bool,
+    manual_percent: int | None,
+    readings: Sequence[ThermalReading],
+    now: float,
+) -> int:
+    # A manual set-fan-percent records manualPercent in the state file;
+    # while present it is the desired percent (thermal boost still acts
+    # as a BOOST_FAN_PERCENT floor under sustained heat). Out-of-band
+    # percent-only writes without manualPercent are normalized back to
+    # the default/boost percent.
+    if not present:
+        # Reconnect starts from the default profile with fresh sustained
+        # windows, matching daemon start after boot/login.
+        state.reset_fan_boost()
+        if manual_percent is None:
+            return DEFAULT_FAN_PERCENT
+        return manual_percent
+
+    boosted_percent = evaluate_fan_boost(state, now=now, readings=readings)
+    if manual_percent is None:
+        return boosted_percent
+    if state.boosted:
+        return max(manual_percent, BOOST_FAN_PERCENT)
+    return manual_percent
+
+
+def _sync_watch_fan_percent(
+    state: PadWatchState,
+    desired_percent: int,
+    file_state: dict[str, object] | None,
+    percent_writer: Callable[[int], object],
+) -> None:
+    # Compare against the keepalive state file (the percent the loop actually
+    # applies), not just internal tracking, so out-of-band changes are
+    # normalized back to the desired percent on this poll.
+    file_percent = desired_percent
+    if isinstance(file_state, dict):
+        file_percent = clamp_percent(file_state.get("percent", desired_percent))
+    if desired_percent != file_percent:
+        try:
+            percent_writer(desired_percent)
+        except OSError as exc:
+            _watch_log(f"fan percent update failed: {exc}")
+        else:
+            state.fan_percent = desired_percent
+    else:
+        state.fan_percent = desired_percent
+
+
 def run_pad_watch_tick(
     state: PadWatchState,
     info: dict[str, object],
@@ -1374,10 +1545,7 @@ def run_pad_watch_tick(
     off_notification_settings_reader: Callable[[], dict[str, int]] = resolve_off_notification_settings,
 ) -> PadWatchState:
     current = time.monotonic() if now is None else now
-    if (
-        state.last_check_at is not None
-        and current - state.last_check_at < WATCH_POLL_SECONDS
-    ):
+    if _tick_throttled(state, current):
         return state
     state.last_check_at = current
 
@@ -1398,44 +1566,11 @@ def run_pad_watch_tick(
     # snapshot even while the pad is unplugged, and for boost while present.
     readings = readings_reader()
 
-    # A manual set-fan-percent records manualPercent in the state file;
-    # while present it is the desired percent (thermal boost still acts
-    # as a BOOST_FAN_PERCENT floor under sustained heat). Out-of-band
-    # percent-only writes without manualPercent are normalized back below.
     manual_percent = read_manual_percent(file_state)
-    if present:
-        boosted_percent = evaluate_fan_boost(state, now=current, readings=readings)
-        if manual_percent is None:
-            desired_percent = boosted_percent
-        elif state.boosted:
-            desired_percent = max(manual_percent, BOOST_FAN_PERCENT)
-        else:
-            desired_percent = manual_percent
-    else:
-        # Reconnect starts from the default profile with fresh sustained
-        # windows, matching daemon start after boot/login.
-        state.reset_fan_boost()
-        desired_percent = (
-            DEFAULT_FAN_PERCENT if manual_percent is None else manual_percent
-        )
-
-    # Compare against the keepalive state file (the percent the loop actually
-    # applies), not just internal tracking, so out-of-band changes are
-    # normalized back to the desired percent on this poll.
-    file_percent = (
-        clamp_percent(file_state.get("percent", desired_percent))
-        if isinstance(file_state, dict)
-        else desired_percent
+    desired_percent = _desired_watch_fan_percent(
+        state, present, manual_percent, readings, current
     )
-    if desired_percent != file_percent:
-        try:
-            percent_writer(desired_percent)
-        except OSError as exc:
-            _watch_log(f"fan percent update failed: {exc}")
-        else:
-            state.fan_percent = desired_percent
-    else:
-        state.fan_percent = desired_percent
+    _sync_watch_fan_percent(state, desired_percent, file_state, percent_writer)
 
     # A deliberate manual 0% means the fan is stopped on purpose: keep
     # the red "off" LED color above, but don't raise off/overheating
@@ -1701,6 +1836,39 @@ def ensure_fan_keepalive_running(
     }
 
 
+def _debounce_absent_device_identity(
+    device_info: dict[str, object],
+    previous_identity: str | None,
+    last_device_identity: str | None,
+    absent_streak: int,
+) -> tuple[str | None, int]:
+    """Keep the previous identity through brief enumeration misses.
+
+    Enumeration can miss the pad for an iteration during a hidraw
+    rebind, and resetting the identity then makes the next iteration
+    rewrite the state-file color (red flash) before the watcher
+    restores the state color. Only a sustained absence counts as a
+    disconnect/reconnect.
+    """
+    if device_info.get("present") is True:
+        return last_device_identity, 0
+    absent_streak += 1
+    if absent_streak < 3 and previous_identity is not None:
+        return previous_identity, absent_streak
+    return last_device_identity, absent_streak
+
+
+def _run_watch_tick_safely(watch_state: PadWatchState, device_info: dict[str, object]) -> None:
+    # The watcher must never kill the daemon: a transient hidraw
+    # rebind (each fan-curve write recreates the node) can fail a
+    # read/write mid-tick, and a crashed daemon re-applies the red
+    # off-profile on every systemd restart (red/green blinking).
+    try:
+        run_pad_watch_tick(watch_state, device_info)
+    except (OSError, RazerProtocolError, ValueError) as exc:
+        _watch_log(f"watch tick failed, will retry next poll: {exc}")
+
+
 def run_fan_keepalive() -> int:
     global _fan_keepalive_running
     _fan_keepalive_running = True
@@ -1730,25 +1898,16 @@ def run_fan_keepalive() -> int:
                     state,
                     last_device_identity,
                 )
-            except (OSError, RuntimeError, RazerProtocolError, ValueError) as exc:
+            except (OSError, RuntimeError, ValueError) as exc:
                 _watch_log(f"keepalive iteration failed, will retry: {exc}")
                 time.sleep(FAN_KEEPALIVE_INTERVAL_MS / 1000.0)
                 continue
             if not should_continue:
                 break
 
-            # Debounce absent-device identity resets: enumeration can
-            # miss the pad for an iteration during a hidraw rebind, and
-            # resetting the identity then makes the next iteration
-            # rewrite the state-file color (red flash) before the
-            # watcher restores the state color. Only a sustained
-            # absence counts as a disconnect/reconnect.
-            if device_info.get("present") is not True:
-                absent_streak += 1
-                if absent_streak < 3 and previous_identity is not None:
-                    last_device_identity = previous_identity
-            else:
-                absent_streak = 0
+            last_device_identity, absent_streak = _debounce_absent_device_identity(
+                device_info, previous_identity, last_device_identity, absent_streak
+            )
 
             if color_written:
                 # The keepalive just overwrote the LED color; make the
@@ -1756,14 +1915,7 @@ def run_fan_keepalive() -> int:
                 # of trusting its applied-color cache.
                 watch_state.invalidate_applied_color()
 
-            # The watcher must never kill the daemon: a transient hidraw
-            # rebind (each fan-curve write recreates the node) can fail a
-            # read/write mid-tick, and a crashed daemon re-applies the red
-            # off-profile on every systemd restart (red/green blinking).
-            try:
-                run_pad_watch_tick(watch_state, device_info)
-            except (OSError, RazerProtocolError, ValueError) as exc:
-                _watch_log(f"watch tick failed, will retry next poll: {exc}")
+            _run_watch_tick_safely(watch_state, device_info)
 
             time.sleep(FAN_KEEPALIVE_INTERVAL_MS / 1000.0)
     finally:

@@ -63,9 +63,29 @@ warns if they are missing). The daemon/CLI path does not need them.
 The profile daemon also watches whether the pad is actually cooling:
 
 - **Off** means USB absent, or USB present with an actual fan value of 0 RPM (read back over the control interface) while the daemon is commanding the fan. USB present with unknown actual fan value (e.g. hidraw control interface not writable) is not treated as off.
-- After boot/login, and again on every later on→off transition, there is a **20s grace period**. If the pad is on by then, no notification is sent. If it is still off, exactly **one** notification is sent, including a snapshot of current temperatures when sensors are readable. That initial notification is persistent (it stays until dismissed), since at boot you may not be at the screen when it first appears; if the desktop notification service is not up yet when the daemon first tries, the send is retried every poll until it gets through.
-- While the pad stays off, temperatures are polled every 5s. When any component reaches its threshold, a critical notification listing the offending temperatures is sent and repeated at most every **60s**, replacing the previous notification instead of stacking new ones.
-- Turning the pad back on stops the alerts silently (no confirmation notification) and resets the episode, so the next off period gets a fresh grace period and initial notification.
+- After boot/login, and again on every later on→off transition, there is a **20s delay** (`OFF_GRACE_SECONDS`) before the first "pad is off" notification — at login this lets the desktop settle and gives time to power the pad on. If the pad is on by then, no notification is sent. If it is still off, the notification is sent including a snapshot of current temperatures when sensors are readable, then **repeated every 60s for 3 sends total** per off episode (first send included), each with a fresh temperature snapshot. Each repeat is a fresh notification so it pops up again even if the previous copy was missed or dismissed. These notifications are persistent (they stay until dismissed), since at boot you may not be at the screen when the first appears; if the desktop notification service is not up yet when the daemon first tries, the send is retried every poll until it gets through (failed sends do not advance the count or the repeat schedule).
+- While the pad stays off, temperatures are polled every 5s. When any component reaches its threshold, a critical notification listing the offending temperatures is sent and repeated at most every **60s**, replacing the latest notification instead of stacking new ones. Overheating alerts are not delayed by a pending repeat: they fire between repeats (once the first "pad is off" notification has gone out) and after the repeat schedule is exhausted.
+- Turning the pad back on stops the alerts silently (no confirmation notification) and resets the episode, so the next off period gets a fresh delay and repeat schedule.
+
+The delay, repeat count, and repeat interval are configurable via environment variables (read at daemon start), e.g. in a systemd user drop-in:
+
+```bash
+systemctl --user edit razer-cooling-pad.service
+# add:
+# [Service]
+# Environment=RAZER_COOLING_PAD_OFF_GRACE_SECONDS=30
+# Environment=RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT=3
+# Environment=RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS=60
+systemctl --user restart razer-cooling-pad.service
+```
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `RAZER_COOLING_PAD_OFF_GRACE_SECONDS` | `20` | Delay after login / on→off before the first send |
+| `RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT` | `3` | Total "pad is off" sends per off episode, first included (`1` = single notification, the previous behavior) |
+| `RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS` | `60` | Interval between those sends |
+
+Invalid values fall back to the defaults; the count is clamped to at least 1 and the delays to at least 0. The active values are reported by `thermal-status` under `offNotification`.
 - The LED color mirrors the cooling state whenever the pad is present: **red while the fan is off, bright green `(0, 255, 0)` while it is running**, updated within one poll of a transition (only on change; write failures are logged and retried next poll). This overrides the static color from `apply` while the daemon runs. A manual `set-static-color` instead records a `manualColor` override in the keepalive state file that sticks (the watcher and reconnect rewrites drive it instead of red/green) until the daemon/profile restarts (service restart, login, or an `apply`) or shutdown clears the state; use **Apply default profile** to return to red/green state colors. The device identity used for reconnect color rewrites is the stable USB device path (from the hidraw candidates), not the hidraw name, which flaps on every fan-write rebind — keying on the hidraw name previously made the keepalive rewrite red and the watcher green on every rename (red/green switching); absent-device identity resets are likewise debounced over several polls.
 
 | Component | Threshold |
@@ -76,7 +96,7 @@ The profile daemon also watches whether the pad is actually cooling:
 
 Temperatures are read unprivileged from `hwmon` sysfs by driver name — CPU: `k10temp`, `coretemp`, `zenpower`; GPU: `amdgpu`, `nouveau`; SSD: `nvme` — with an `nvidia-smi` fallback when no GPU hwmon sensor exists. Notifications are sent with `notify-send` and need an active desktop session; if they cannot be shown, the daemon logs to the journal and keeps running. If no sensors are readable, the initial "pad is off" notification still fires, but no overheating repeats can trigger.
 
-All tunables (`OFF_GRACE_SECONDS`, `WATCH_POLL_SECONDS`, `OVERHEAT_REPEAT_SECONDS`, `CPU_TEMP_THRESHOLD_C`, `GPU_TEMP_THRESHOLD_C`, `SSD_TEMP_THRESHOLD_C`, boost constants below) are constants at the top of `cooling-pad-hid.py`.
+All tunables (`OFF_GRACE_SECONDS`, `OFF_NOTIFICATION_COUNT`, `OFF_NOTIFICATION_REPEAT_SECONDS`, `WATCH_POLL_SECONDS`, `OVERHEAT_REPEAT_SECONDS`, `CPU_TEMP_THRESHOLD_C`, `GPU_TEMP_THRESHOLD_C`, `SSD_TEMP_THRESHOLD_C`, boost constants below) are constants at the top of `cooling-pad-hid.py`; the three off-notification ones can also be overridden by environment variable as shown above.
 
 ### Thermal fan boost
 
@@ -201,6 +221,7 @@ Expected result:
 - JSON with `"padOff": false` while the pad is cooling, `"padOff": true` when it is off
 - a `readings` list with CPU, GPU, and each NVMe SSD temperature in °C
 - the active `thresholds` (CPU/GPU 80°C, SSD 70°C)
+- the active `offNotification` settings (`count`, `delaySeconds`, `repeatSeconds`)
 
 Open the GUI (same status without the CLI):
 

@@ -278,9 +278,11 @@ class SendNotificationTests(unittest.TestCase):
 
 
 class PadWatchStateMachineTests(unittest.TestCase):
-    def test_one_initial_notification_after_grace_per_episode(self) -> None:
+    def test_initial_notification_repeats_after_grace_per_episode(self) -> None:
         state = cooling_pad_hid.PadWatchState()
         notifier = FakeNotifier()
+        self.assertEqual(cooling_pad_hid.OFF_NOTIFICATION_COUNT, 3)
+        self.assertEqual(cooling_pad_hid.OFF_NOTIFICATION_REPEAT_SECONDS, 60)
 
         cooling_pad_hid.evaluate_pad_watch(state, now=100.0, off=True, readings=LOW_READINGS, notifier=notifier)
         cooling_pad_hid.evaluate_pad_watch(state, now=119.0, off=True, readings=LOW_READINGS, notifier=notifier)
@@ -296,9 +298,31 @@ class PadWatchStateMachineTests(unittest.TestCase):
         self.assertIsNone(replace_id)
         self.assertIn("CPU 50°C", body)
         self.assertIn("nvme0 35°C", body)
+        self.assertEqual(state.initial_count, 1)
+        self.assertEqual(state.last_initial_at, 120.0)
 
-        cooling_pad_hid.evaluate_pad_watch(state, now=300.0, off=True, readings=LOW_READINGS, notifier=notifier)
+        # No repeat before the repeat interval elapses.
+        cooling_pad_hid.evaluate_pad_watch(state, now=179.0, off=True, readings=LOW_READINGS, notifier=notifier)
         self.assertEqual(len(notifier.calls), 1)
+
+        # Second send is a fresh notification (no replace_id) carrying a
+        # fresh temperature snapshot.
+        warmer = [cooling_pad_hid.ThermalReading("cpu", "Tctl", 55.0)]
+        cooling_pad_hid.evaluate_pad_watch(state, now=180.0, off=True, readings=warmer, notifier=notifier)
+        self.assertEqual(len(notifier.calls), 2)
+        self.assertIsNone(notifier.calls[1][4])
+        self.assertIn("CPU 55°C", notifier.calls[1][1])
+        self.assertEqual(state.initial_count, 2)
+
+        cooling_pad_hid.evaluate_pad_watch(state, now=240.0, off=True, readings=LOW_READINGS, notifier=notifier)
+        self.assertEqual(len(notifier.calls), 3)
+        self.assertEqual(state.initial_count, 3)
+
+        # Capped at OFF_NOTIFICATION_COUNT total sends per episode.
+        cooling_pad_hid.evaluate_pad_watch(state, now=300.0, off=True, readings=LOW_READINGS, notifier=notifier)
+        cooling_pad_hid.evaluate_pad_watch(state, now=1000.0, off=True, readings=LOW_READINGS, notifier=notifier)
+        self.assertEqual(len(notifier.calls), 3)
+        self.assertTrue(all(call[4] is None for call in notifier.calls))
 
     def test_initial_failure_retries_on_next_tick(self) -> None:
         state = cooling_pad_hid.PadWatchState()
@@ -311,6 +335,14 @@ class PadWatchStateMachineTests(unittest.TestCase):
         cooling_pad_hid.evaluate_pad_watch(state, now=25.0, off=True, readings=LOW_READINGS, notifier=notifier)
         self.assertTrue(state.initial_notified)
         self.assertEqual(len(notifier.calls), 2)
+        # The failed send does not count or start the repeat interval:
+        # the next repeat is due 60s after the successful retry at t=25.
+        self.assertEqual(state.initial_count, 1)
+        cooling_pad_hid.evaluate_pad_watch(state, now=30.0, off=True, readings=LOW_READINGS, notifier=notifier)
+        self.assertEqual(len(notifier.calls), 2)
+        cooling_pad_hid.evaluate_pad_watch(state, now=85.0, off=True, readings=LOW_READINGS, notifier=notifier)
+        self.assertEqual(len(notifier.calls), 3)
+        self.assertEqual(state.initial_count, 2)
 
     def test_overheat_alerts_rate_limited_and_replace_notification(self) -> None:
         state = cooling_pad_hid.PadWatchState()
@@ -325,12 +357,22 @@ class PadWatchStateMachineTests(unittest.TestCase):
         self.assertEqual(replace_id, 42)
         self.assertIn("CPU 84°C", body)
 
+        # Between initial repeats, overheating still alerts immediately
+        # (rate-limited); the repeat due at t=80 is a fresh normal send.
         cooling_pad_hid.evaluate_pad_watch(state, now=80.0, off=True, readings=HOT_CPU_READINGS, notifier=notifier)
-        self.assertEqual(len(notifier.calls), 2)
-
-        cooling_pad_hid.evaluate_pad_watch(state, now=85.0, off=True, readings=HOT_CPU_READINGS, notifier=notifier)
         self.assertEqual(len(notifier.calls), 3)
-        self.assertEqual(notifier.calls[2][4], 43)
+        self.assertEqual(notifier.calls[2][0], "Cooling pad is off")
+        self.assertEqual(notifier.calls[2][2], "normal")
+        self.assertIsNone(notifier.calls[2][4])
+
+        cooling_pad_hid.evaluate_pad_watch(state, now=84.0, off=True, readings=HOT_CPU_READINGS, notifier=notifier)
+        self.assertEqual(len(notifier.calls), 3)
+
+        # Overheat repeat (60s after t=25) replaces the latest notification.
+        cooling_pad_hid.evaluate_pad_watch(state, now=85.0, off=True, readings=HOT_CPU_READINGS, notifier=notifier)
+        self.assertEqual(len(notifier.calls), 4)
+        self.assertEqual(notifier.calls[3][2], "critical")
+        self.assertEqual(notifier.calls[3][4], 44)
 
     def test_recovery_resets_silently_and_rearms(self) -> None:
         state = cooling_pad_hid.PadWatchState()
@@ -344,6 +386,8 @@ class PadWatchStateMachineTests(unittest.TestCase):
         self.assertEqual(len(notifier.calls), calls_before_recovery)
         self.assertIsNone(state.off_since)
         self.assertFalse(state.initial_notified)
+        self.assertEqual(state.initial_count, 0)
+        self.assertIsNone(state.last_initial_at)
         self.assertIsNone(state.notification_id)
 
         cooling_pad_hid.evaluate_pad_watch(state, now=40.0, off=True, readings=LOW_READINGS, notifier=notifier)
@@ -353,6 +397,11 @@ class PadWatchStateMachineTests(unittest.TestCase):
         self.assertEqual(len(notifier.calls), calls_before_recovery + 1)
         self.assertIsNone(notifier.calls[-1][4])
 
+        # The repeat schedule re-arms for the new episode too.
+        cooling_pad_hid.evaluate_pad_watch(state, now=120.0, off=True, readings=LOW_READINGS, notifier=notifier)
+        self.assertEqual(len(notifier.calls), calls_before_recovery + 2)
+        self.assertEqual(state.initial_count, 2)
+
     def test_no_sensors_still_sends_initial_and_stays_silent_after(self) -> None:
         state = cooling_pad_hid.PadWatchState()
         notifier = FakeNotifier()
@@ -360,10 +409,67 @@ class PadWatchStateMachineTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             cooling_pad_hid.evaluate_pad_watch(state, now=0.0, off=True, readings=[], notifier=notifier)
             cooling_pad_hid.evaluate_pad_watch(state, now=20.0, off=True, readings=[], notifier=notifier)
+            self.assertEqual(len(notifier.calls), 1)
+            cooling_pad_hid.evaluate_pad_watch(state, now=79.0, off=True, readings=[], notifier=notifier)
+            self.assertEqual(len(notifier.calls), 1)
+            cooling_pad_hid.evaluate_pad_watch(state, now=80.0, off=True, readings=[], notifier=notifier)
+            cooling_pad_hid.evaluate_pad_watch(state, now=140.0, off=True, readings=[], notifier=notifier)
             cooling_pad_hid.evaluate_pad_watch(state, now=200.0, off=True, readings=[], notifier=notifier)
+            cooling_pad_hid.evaluate_pad_watch(state, now=1000.0, off=True, readings=[], notifier=notifier)
+
+        # Repeats still go out (capped at 3), then silence: no overheating
+        # alerts can trigger without sensors.
+        self.assertEqual(len(notifier.calls), 3)
+        self.assertTrue(all("No temperature sensors" in call[1] for call in notifier.calls))
+
+    def test_off_notification_count_one_restores_single_send(self) -> None:
+        state = cooling_pad_hid.PadWatchState()
+        notifier = FakeNotifier()
+
+        with mock.patch.object(cooling_pad_hid, "OFF_NOTIFICATION_COUNT", 1):
+            cooling_pad_hid.evaluate_pad_watch(state, now=0.0, off=True, readings=LOW_READINGS, notifier=notifier)
+            cooling_pad_hid.evaluate_pad_watch(state, now=20.0, off=True, readings=LOW_READINGS, notifier=notifier)
+            cooling_pad_hid.evaluate_pad_watch(state, now=1000.0, off=True, readings=LOW_READINGS, notifier=notifier)
 
         self.assertEqual(len(notifier.calls), 1)
-        self.assertIn("No temperature sensors", notifier.calls[0][1])
+
+    def test_off_notification_delay_and_interval_are_configurable(self) -> None:
+        state = cooling_pad_hid.PadWatchState()
+        notifier = FakeNotifier()
+
+        with mock.patch.object(cooling_pad_hid, "OFF_GRACE_SECONDS", 5), \
+             mock.patch.object(cooling_pad_hid, "OFF_NOTIFICATION_COUNT", 2), \
+             mock.patch.object(cooling_pad_hid, "OFF_NOTIFICATION_REPEAT_SECONDS", 10):
+            cooling_pad_hid.evaluate_pad_watch(state, now=0.0, off=True, readings=LOW_READINGS, notifier=notifier)
+            cooling_pad_hid.evaluate_pad_watch(state, now=4.0, off=True, readings=LOW_READINGS, notifier=notifier)
+            self.assertEqual(notifier.calls, [])
+            cooling_pad_hid.evaluate_pad_watch(state, now=5.0, off=True, readings=LOW_READINGS, notifier=notifier)
+            self.assertEqual(len(notifier.calls), 1)
+            cooling_pad_hid.evaluate_pad_watch(state, now=14.0, off=True, readings=LOW_READINGS, notifier=notifier)
+            self.assertEqual(len(notifier.calls), 1)
+            cooling_pad_hid.evaluate_pad_watch(state, now=15.0, off=True, readings=LOW_READINGS, notifier=notifier)
+            self.assertEqual(len(notifier.calls), 2)
+            cooling_pad_hid.evaluate_pad_watch(state, now=100.0, off=True, readings=LOW_READINGS, notifier=notifier)
+            self.assertEqual(len(notifier.calls), 2)
+
+    def test_off_notification_env_tunables(self) -> None:
+        env_int = cooling_pad_hid._env_int
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(env_int("RAZER_COOLING_PAD_TEST", 3, minimum=0), 3)
+        with mock.patch.dict(os.environ, {"RAZER_COOLING_PAD_TEST": " 5 "}):
+            self.assertEqual(env_int("RAZER_COOLING_PAD_TEST", 3, minimum=0), 5)
+        with mock.patch.dict(os.environ, {"RAZER_COOLING_PAD_TEST": "junk"}):
+            self.assertEqual(env_int("RAZER_COOLING_PAD_TEST", 3, minimum=0), 3)
+        with mock.patch.dict(os.environ, {"RAZER_COOLING_PAD_TEST": ""}):
+            self.assertEqual(env_int("RAZER_COOLING_PAD_TEST", 3, minimum=0), 3)
+        with mock.patch.dict(os.environ, {"RAZER_COOLING_PAD_TEST": "-2"}):
+            self.assertEqual(env_int("RAZER_COOLING_PAD_TEST", 3, minimum=0), 0)
+            self.assertEqual(env_int("RAZER_COOLING_PAD_TEST", 3, minimum=1), 1)
+
+    def test_off_notification_defaults(self) -> None:
+        self.assertEqual(cooling_pad_hid.OFF_GRACE_SECONDS, 20)
+        self.assertEqual(cooling_pad_hid.OFF_NOTIFICATION_COUNT, 3)
+        self.assertEqual(cooling_pad_hid.OFF_NOTIFICATION_REPEAT_SECONDS, 60)
 
     def test_thresholds_per_kind(self) -> None:
         exceeds = cooling_pad_hid.reading_exceeds_threshold
@@ -1006,6 +1112,14 @@ class ThermalStatusTests(unittest.TestCase):
             [{"kind": "cpu", "label": "Tctl", "celsius": 50.0}],
         )
         self.assertEqual(status["thresholds"], {"cpu": 80, "gpu": 80, "ssd": 70})
+        self.assertEqual(
+            status["offNotification"],
+            {
+                "count": cooling_pad_hid.OFF_NOTIFICATION_COUNT,
+                "delaySeconds": cooling_pad_hid.OFF_GRACE_SECONDS,
+                "repeatSeconds": cooling_pad_hid.OFF_NOTIFICATION_REPEAT_SECONDS,
+            },
+        )
 
 
 if __name__ == "__main__":

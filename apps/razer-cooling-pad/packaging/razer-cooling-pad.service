@@ -4,6 +4,13 @@ ConditionPathExists=%h/.local/lib/razer-cooling-pad/cooling-pad-hid.py
 
 [Service]
 Type=simple
+# "Cooling pad is off" notification repeats after login/off transitions.
+# Uncomment (or set in a drop-in via `systemctl --user edit razer-cooling-pad.service`)
+# to tune: delay before the first send, total sends per off episode
+# (1 = single notification), and interval between sends.
+#Environment=RAZER_COOLING_PAD_OFF_GRACE_SECONDS=20
+#Environment=RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT=3
+#Environment=RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS=60
 ExecStart=/usr/bin/python3 %h/.local/lib/razer-cooling-pad/cooling-pad-hid.py profile-daemon 20 255 0 0
 Restart=on-failure
 RestartSec=2

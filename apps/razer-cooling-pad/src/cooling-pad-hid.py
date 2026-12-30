@@ -61,7 +61,36 @@ FAN_KEEPALIVE_INTERVAL_MS = 750
 FAN_KEEPALIVE_VERIFY_TIMEOUT_MS = 2500
 FAN_KEEPALIVE_PID_BASENAME = f"razer-cooling-pad-fan-{os.getuid()}.pid"
 FAN_KEEPALIVE_STATE_BASENAME = f"razer-cooling-pad-fan-{os.getuid()}.json"
-OFF_GRACE_SECONDS = 20
+
+
+def _env_int(name: str, default: int, *, minimum: int) -> int:
+    """Integer tunable overridable via environment; invalid values fall back."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+# Delay before the first "pad is off" notification of an episode (after
+# login/daemon start and after every later on->off transition), how many
+# times that notification is sent in total, and the interval between those
+# sends. Overridable without editing this file, e.g. via a systemd user
+# drop-in (`systemctl --user edit razer-cooling-pad.service`):
+#   Environment=RAZER_COOLING_PAD_OFF_GRACE_SECONDS=20
+#   Environment=RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT=3
+#   Environment=RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS=60
+# A count of 1 restores the single-notification behavior. Invalid values
+# fall back to the defaults; counts below 1 and delays below 0 are clamped.
+OFF_GRACE_SECONDS = _env_int("RAZER_COOLING_PAD_OFF_GRACE_SECONDS", 20, minimum=0)
+OFF_NOTIFICATION_COUNT = _env_int(
+    "RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT", 3, minimum=1
+)
+OFF_NOTIFICATION_REPEAT_SECONDS = _env_int(
+    "RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS", 60, minimum=0
+)
 WATCH_POLL_SECONDS = 5
 OVERHEAT_REPEAT_SECONDS = 60
 CPU_TEMP_THRESHOLD_C = 80
@@ -796,6 +825,10 @@ class ThermalReading:
 class PadWatchState:
     off_since: float | None = None
     initial_notified: bool = False
+    # Successful "pad is off" sends this episode and when the last one
+    # went out; repeats are scheduled from the latter.
+    initial_count: int = 0
+    last_initial_at: float | None = None
     last_overheat_at: float | None = None
     notification_id: int | None = None
     last_check_at: float | None = None
@@ -813,6 +846,8 @@ class PadWatchState:
     def reset(self) -> None:
         self.off_since = None
         self.initial_notified = False
+        self.initial_count = 0
+        self.last_initial_at = None
         self.last_overheat_at = None
         self.notification_id = None
         self.no_sensors_logged = False
@@ -1113,30 +1148,50 @@ def evaluate_pad_watch(
         state.off_since = now
         return state
 
-    if not state.initial_notified:
-        if now - state.off_since < OFF_GRACE_SECONDS:
-            return state
-
-        snapshot = format_temperature_snapshot(readings)
-        body = "Turn on the Razer cooling pad."
-        if snapshot:
-            body = f"{body} {snapshot}"
+    initial_target = max(1, OFF_NOTIFICATION_COUNT)
+    if state.initial_count < initial_target:
+        if state.initial_count == 0:
+            # Delay before the first send of an episode: after login this
+            # lets the desktop settle and gives time to power the pad on.
+            if now - state.off_since < OFF_GRACE_SECONDS:
+                return state
+            repeat_due = True
         else:
-            body = f"{body} No temperature sensors are readable."
-        notification_id = notifier(
-            "Cooling pad is off",
-            body,
-            "normal",
-            INITIAL_NOTIFICATION_EXPIRE_MS,
-            state.notification_id,
-        )
-        if notification_id is not None:
-            state.initial_notified = True
-            state.notification_id = notification_id
-            if not readings and not state.no_sensors_logged:
-                _watch_log("no temperature sensors readable; overheating alerts unavailable.")
-                state.no_sensors_logged = True
-        return state
+            repeat_due = (
+                state.last_initial_at is None
+                or now - state.last_initial_at >= OFF_NOTIFICATION_REPEAT_SECONDS
+            )
+
+        if repeat_due:
+            snapshot = format_temperature_snapshot(readings)
+            body = "Turn on the Razer cooling pad."
+            if snapshot:
+                body = f"{body} {snapshot}"
+            else:
+                body = f"{body} No temperature sensors are readable."
+            # Fresh notification per repeat (no replace_id): a repeat must
+            # pop up again even if the previous copy was already seen or
+            # dismissed. Overheat alerts below still replace the latest id.
+            notification_id = notifier(
+                "Cooling pad is off",
+                body,
+                "normal",
+                INITIAL_NOTIFICATION_EXPIRE_MS,
+                None,
+            )
+            if notification_id is not None:
+                state.initial_notified = True
+                state.initial_count += 1
+                state.last_initial_at = now
+                state.notification_id = notification_id
+                if not readings and not state.no_sensors_logged:
+                    _watch_log("no temperature sensors readable; overheating alerts unavailable.")
+                    state.no_sensors_logged = True
+            # On failure neither count nor schedule advance: the next tick
+            # retries (e.g. until the desktop notification service is up).
+            return state
+        # Repeat not due yet: fall through so overheating alerts are not
+        # delayed until the repeat schedule is exhausted.
 
     if not readings:
         if not state.no_sensors_logged:
@@ -1315,6 +1370,11 @@ def read_thermal_status(info: dict[str, object] | None = None) -> dict[str, obje
             "cpu": CPU_TEMP_THRESHOLD_C,
             "gpu": GPU_TEMP_THRESHOLD_C,
             "ssd": SSD_TEMP_THRESHOLD_C,
+        },
+        "offNotification": {
+            "count": max(1, OFF_NOTIFICATION_COUNT),
+            "delaySeconds": OFF_GRACE_SECONDS,
+            "repeatSeconds": OFF_NOTIFICATION_REPEAT_SECONDS,
         },
     }
 

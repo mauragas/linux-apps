@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Razer Keyboard RGB Control
+GenericName=Keyboard RGB settings
+Comment=Control Razer BlackWidow V3 Tenkeyless RGB lighting via OpenRazer
+Exec=razer-keyboard-rgb-control
+Icon=io.github.mauragas.razer-keyboard-rgb-control
+Terminal=false
+Categories=Settings;HardwareSettings;
+StartupWMClass=io.github.mauragas.razer-keyboard-rgb-control

@@ -1,0 +1,17 @@
+[Unit]
+Description=Razer Keyboard RGB Control daemon (saved RGB lighting for the BlackWidow V3 Tenkeyless)
+Documentation=file:__PREFIX__/share/doc/razer-keyboard-rgb-control/README.md
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=__PREFIX__/bin/razer-keyboard-rgb-controld
+# Deliberate: NOT Restart=always. A crashed daemon is relaunched by
+# on-failure so the session keeps working; config changes never need a
+# restart at all (the daemon watches config.json). See README.
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

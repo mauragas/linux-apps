@@ -38,8 +38,14 @@ backends:
   instead of the default 20% (sustained heat still raises it to at
   least the 30% boost) and drives the manual color instead of the
   red-off/green-on state colors, until the service restarts, a profile
-  is applied, or shutdown stops the daemon. The GUI has no config file
-  and does not edit the daemon's tunables.
+  is applied, or shutdown stops the daemon.
+- **Pad-off notification controls**: Delay (s), Times and Every (s) spin
+  buttons for the "pad is off" alert after login (see "Off / overheating
+  alerts"). **Apply** saves them to
+  `~/.config/razer-cooling-pad/off-notification.conf`, which the daemon
+  reads live on every watch tick — no service restart needed, and the
+  values persist across logins. The GUI does not edit the daemon's other
+  tunables.
 
 Dependencies: `python3` with PyGObject GTK 4 + libadwaita bindings
 (on Debian/Ubuntu: `python3-gi gir1.2-gtk-4.0 gir1.2-adw-1`; the installer
@@ -67,7 +73,7 @@ The profile daemon also watches whether the pad is actually cooling:
 - While the pad stays off, temperatures are polled every 5s. When any component reaches its threshold, a critical notification listing the offending temperatures is sent and repeated at most every **60s**, replacing the latest notification instead of stacking new ones. Overheating alerts are not delayed by a pending repeat: they fire between repeats (once the first "pad is off" notification has gone out) and after the repeat schedule is exhausted.
 - Turning the pad back on stops the alerts silently (no confirmation notification) and resets the episode, so the next off period gets a fresh delay and repeat schedule.
 
-The delay, repeat count, and repeat interval are configurable via environment variables (read at daemon start), e.g. in a systemd user drop-in:
+The delay, repeat count, and repeat interval are configurable in the GUI's **Pad-off notification** controls (Delay / Times / Every + Apply), which write `~/.config/razer-cooling-pad/off-notification.conf`; the daemon re-reads that file on every watch tick, so GUI changes apply immediately and persist across logins. They can also be set via environment variables (read at daemon start, e.g. in a systemd user drop-in), which override the config file:
 
 ```bash
 systemctl --user edit razer-cooling-pad.service
@@ -85,7 +91,7 @@ systemctl --user restart razer-cooling-pad.service
 | `RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT` | `3` | Total "pad is off" sends per off episode, first included (`1` = single notification, the previous behavior) |
 | `RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS` | `60` | Interval between those sends |
 
-Invalid values fall back to the defaults; the count is clamped to at least 1 and the delays to at least 0. The active values are reported by `thermal-status` under `offNotification`.
+Precedence is built-in defaults < config file (GUI) < environment variables. Invalid values are ignored (falling back to the next layer); the count is clamped to at least 1 and the delays to at least 0 (the GUI additionally caps delay/interval at 3600s and count at 20). The active resolved values are reported by `thermal-status` under `offNotification` and seed the GUI controls on refresh.
 - The LED color mirrors the cooling state whenever the pad is present: **red while the fan is off, bright green `(0, 255, 0)` while it is running**, updated within one poll of a transition (only on change; write failures are logged and retried next poll). This overrides the static color from `apply` while the daemon runs. A manual `set-static-color` instead records a `manualColor` override in the keepalive state file that sticks (the watcher and reconnect rewrites drive it instead of red/green) until the daemon/profile restarts (service restart, login, or an `apply`) or shutdown clears the state; use **Apply default profile** to return to red/green state colors. The device identity used for reconnect color rewrites is the stable USB device path (from the hidraw candidates), not the hidraw name, which flaps on every fan-write rebind — keying on the hidraw name previously made the keepalive rewrite red and the watcher green on every rename (red/green switching); absent-device identity resets are likewise debounced over several polls.
 
 | Component | Threshold |
@@ -96,7 +102,7 @@ Invalid values fall back to the defaults; the count is clamped to at least 1 and
 
 Temperatures are read unprivileged from `hwmon` sysfs by driver name — CPU: `k10temp`, `coretemp`, `zenpower`; GPU: `amdgpu`, `nouveau`; SSD: `nvme` — with an `nvidia-smi` fallback when no GPU hwmon sensor exists. Notifications are sent with `notify-send` and need an active desktop session; if they cannot be shown, the daemon logs to the journal and keeps running. If no sensors are readable, the initial "pad is off" notification still fires, but no overheating repeats can trigger.
 
-All tunables (`OFF_GRACE_SECONDS`, `OFF_NOTIFICATION_COUNT`, `OFF_NOTIFICATION_REPEAT_SECONDS`, `WATCH_POLL_SECONDS`, `OVERHEAT_REPEAT_SECONDS`, `CPU_TEMP_THRESHOLD_C`, `GPU_TEMP_THRESHOLD_C`, `SSD_TEMP_THRESHOLD_C`, boost constants below) are constants at the top of `cooling-pad-hid.py`; the three off-notification ones can also be overridden by environment variable as shown above.
+All tunables (`OFF_GRACE_SECONDS`, `OFF_NOTIFICATION_COUNT`, `OFF_NOTIFICATION_REPEAT_SECONDS`, `WATCH_POLL_SECONDS`, `OVERHEAT_REPEAT_SECONDS`, `CPU_TEMP_THRESHOLD_C`, `GPU_TEMP_THRESHOLD_C`, `SSD_TEMP_THRESHOLD_C`, boost constants below) are constants at the top of `cooling-pad-hid.py`; the three off-notification ones can also be set in the GUI config file and overridden by environment variable as shown above.
 
 ### Thermal fan boost
 

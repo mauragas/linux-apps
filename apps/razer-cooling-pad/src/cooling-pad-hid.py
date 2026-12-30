@@ -63,27 +63,36 @@ FAN_KEEPALIVE_PID_BASENAME = f"razer-cooling-pad-fan-{os.getuid()}.pid"
 FAN_KEEPALIVE_STATE_BASENAME = f"razer-cooling-pad-fan-{os.getuid()}.json"
 
 
-def _env_int(name: str, default: int, *, minimum: int) -> int:
-    """Integer tunable overridable via environment; invalid values fall back."""
-    raw = os.environ.get(name)
+def _parse_int_value(raw: str | None, *, minimum: int) -> int | None:
+    """Parse an integer setting, clamped to ``minimum``; None if invalid."""
     if raw is None or not raw.strip():
-        return default
+        return None
     try:
         return max(minimum, int(raw.strip()))
     except ValueError:
-        return default
+        return None
+
+
+def _env_int(name: str, default: int, *, minimum: int) -> int:
+    """Integer tunable overridable via environment; invalid values fall back."""
+    parsed = _parse_int_value(os.environ.get(name), minimum=minimum)
+    return default if parsed is None else parsed
 
 
 # Delay before the first "pad is off" notification of an episode (after
 # login/daemon start and after every later on->off transition), how many
 # times that notification is sent in total, and the interval between those
-# sends. Overridable without editing this file, e.g. via a systemd user
+# sends. Configurable via the GUI (which writes the XDG config file below,
+# read live by the daemon on every watch tick) and via environment
+# variables, which override the config file, e.g. via a systemd user
 # drop-in (`systemctl --user edit razer-cooling-pad.service`):
 #   Environment=RAZER_COOLING_PAD_OFF_GRACE_SECONDS=20
 #   Environment=RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT=3
 #   Environment=RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS=60
 # A count of 1 restores the single-notification behavior. Invalid values
-# fall back to the defaults; counts below 1 and delays below 0 are clamped.
+# are ignored (falling back to the next layer/default); counts below 1
+# and delays below 0 are clamped. The constants below capture the
+# environment layer at import for callers that pass no explicit settings.
 OFF_GRACE_SECONDS = _env_int("RAZER_COOLING_PAD_OFF_GRACE_SECONDS", 20, minimum=0)
 OFF_NOTIFICATION_COUNT = _env_int(
     "RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT", 3, minimum=1
@@ -91,6 +100,60 @@ OFF_NOTIFICATION_COUNT = _env_int(
 OFF_NOTIFICATION_REPEAT_SECONDS = _env_int(
     "RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS", 60, minimum=0
 )
+OFF_NOTIFICATION_DEFAULTS = {"delaySeconds": 20, "count": 3, "repeatSeconds": 60}
+_OFF_NOTIFICATION_ENV_KEYS = {
+    "delaySeconds": ("RAZER_COOLING_PAD_OFF_GRACE_SECONDS", 0),
+    "count": ("RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT", 1),
+    "repeatSeconds": ("RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS", 0),
+}
+_OFF_NOTIFICATION_CONFIG_BASENAME = "off-notification.conf"
+
+
+def off_notification_config_path() -> Path:
+    config_home = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(config_home) / "razer-cooling-pad" / _OFF_NOTIFICATION_CONFIG_BASENAME
+
+
+def read_off_notification_config(
+    path: Path | None = None,
+) -> dict[str, int]:
+    """Settings from the GUI-written config file; only valid lines present."""
+    text = read_text(path or off_notification_config_path())
+    if text is None:
+        return {}
+    env_to_setting = {
+        env_name: (setting, minimum)
+        for setting, (env_name, minimum) in _OFF_NOTIFICATION_ENV_KEYS.items()
+    }
+    settings: dict[str, int] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, separator, raw_value = stripped.partition("=")
+        if not separator:
+            continue
+        mapped = env_to_setting.get(key.strip())
+        if mapped is None:
+            continue
+        setting, minimum = mapped
+        parsed = _parse_int_value(raw_value, minimum=minimum)
+        if parsed is not None:
+            settings[setting] = parsed
+    return settings
+
+
+def resolve_off_notification_settings(
+    path: Path | None = None,
+) -> dict[str, int]:
+    """Effective settings: defaults < config file < environment variables."""
+    settings = dict(OFF_NOTIFICATION_DEFAULTS)
+    settings.update(read_off_notification_config(path))
+    for setting, (env_name, minimum) in _OFF_NOTIFICATION_ENV_KEYS.items():
+        parsed = _parse_int_value(os.environ.get(env_name), minimum=minimum)
+        if parsed is not None:
+            settings[setting] = parsed
+    return settings
 WATCH_POLL_SECONDS = 5
 OVERHEAT_REPEAT_SECONDS = 60
 CPU_TEMP_THRESHOLD_C = 80
@@ -1139,7 +1202,19 @@ def evaluate_pad_watch(
     off: bool,
     readings: Sequence[ThermalReading],
     notifier: Notifier = send_notification,
+    off_grace_seconds: int | None = None,
+    off_notification_count: int | None = None,
+    off_notification_repeat_seconds: int | None = None,
 ) -> PadWatchState:
+    # Explicit settings (resolved from config file + environment by the
+    # watch tick) win; otherwise fall back to the import-time constants.
+    grace_seconds = OFF_GRACE_SECONDS if off_grace_seconds is None else max(0, off_grace_seconds)
+    count_setting = OFF_NOTIFICATION_COUNT if off_notification_count is None else off_notification_count
+    repeat_seconds = (
+        OFF_NOTIFICATION_REPEAT_SECONDS
+        if off_notification_repeat_seconds is None
+        else max(0, off_notification_repeat_seconds)
+    )
     if not off:
         state.reset()
         return state
@@ -1148,18 +1223,18 @@ def evaluate_pad_watch(
         state.off_since = now
         return state
 
-    initial_target = max(1, OFF_NOTIFICATION_COUNT)
+    initial_target = max(1, count_setting)
     if state.initial_count < initial_target:
         if state.initial_count == 0:
             # Delay before the first send of an episode: after login this
             # lets the desktop settle and gives time to power the pad on.
-            if now - state.off_since < OFF_GRACE_SECONDS:
+            if now - state.off_since < grace_seconds:
                 return state
             repeat_due = True
         else:
             repeat_due = (
                 state.last_initial_at is None
-                or now - state.last_initial_at >= OFF_NOTIFICATION_REPEAT_SECONDS
+                or now - state.last_initial_at >= repeat_seconds
             )
 
         if repeat_due:
@@ -1273,6 +1348,7 @@ def run_pad_watch_tick(
     color_writer: Callable[[int, int, int], object] = _write_watch_color,
     percent_writer: Callable[[int], object] = _write_keepalive_percent,
     state_reader: Callable[[], dict[str, object] | None] = read_keepalive_state,
+    off_notification_settings_reader: Callable[[], dict[str, int]] = resolve_off_notification_settings,
 ) -> PadWatchState:
     current = time.monotonic() if now is None else now
     if (
@@ -1341,9 +1417,15 @@ def run_pad_watch_tick(
     # A deliberate manual 0% means the fan is stopped on purpose: keep
     # the red "off" LED color above, but don't raise off/overheating
     # notifications for it. Boost can still override it under heat.
+    # Off-notification settings are re-read per tick (config file written
+    # by the GUI + environment overrides), so GUI changes apply live.
+    settings = off_notification_settings_reader()
     return evaluate_pad_watch(
         state, now=current, off=off and manual_percent != 0,
         readings=readings, notifier=notifier,
+        off_grace_seconds=settings.get("delaySeconds"),
+        off_notification_count=settings.get("count"),
+        off_notification_repeat_seconds=settings.get("repeatSeconds"),
     )
 
 
@@ -1371,11 +1453,7 @@ def read_thermal_status(info: dict[str, object] | None = None) -> dict[str, obje
             "gpu": GPU_TEMP_THRESHOLD_C,
             "ssd": SSD_TEMP_THRESHOLD_C,
         },
-        "offNotification": {
-            "count": max(1, OFF_NOTIFICATION_COUNT),
-            "delaySeconds": OFF_GRACE_SECONDS,
-            "repeatSeconds": OFF_NOTIFICATION_REPEAT_SECONDS,
-        },
+        "offNotification": resolve_off_notification_settings(),
     }
 
 

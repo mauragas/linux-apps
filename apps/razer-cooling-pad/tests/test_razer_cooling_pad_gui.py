@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -283,6 +285,77 @@ class FormattingTests(unittest.TestCase):
         self.assertIn("Pad detected (USB): no", text)
         self.assertIn("no sensors readable", text)
         self.assertIn("Pad off: yes", text)
+
+
+class OffNotificationSettingsTests(unittest.TestCase):
+    def test_clamp_settings(self) -> None:
+        self.assertEqual(
+            gui.clamp_off_notification_settings(30, 2, 90),
+            {"delaySeconds": 30, "count": 2, "repeatSeconds": 90},
+        )
+        self.assertEqual(
+            gui.clamp_off_notification_settings(99999, 0, -5),
+            {
+                "delaySeconds": gui.OFF_NOTIFICATION_MAX_DELAY_SECONDS,
+                "count": 1,
+                "repeatSeconds": 0,
+            },
+        )
+
+    def test_current_settings_from_thermal_payload(self) -> None:
+        self.assertIsNone(gui.current_off_notification_settings({}))
+        self.assertIsNone(gui.current_off_notification_settings({"offNotification": "x"}))
+        self.assertEqual(
+            gui.current_off_notification_settings(
+                {
+                    "offNotification": {
+                        "delaySeconds": 45,
+                        "count": 0,
+                        "repeatSeconds": "junk",
+                    }
+                }
+            ),
+            {"delaySeconds": 45, "count": 1, "repeatSeconds": 60},
+        )
+
+    def test_format_config_text(self) -> None:
+        text = gui.format_off_notification_config(
+            {"delaySeconds": 30, "count": 4, "repeatSeconds": 120}
+        )
+        self.assertIn("RAZER_COOLING_PAD_OFF_GRACE_SECONDS=30", text)
+        self.assertIn("RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT=4", text)
+        self.assertIn("RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS=120", text)
+
+    def test_write_settings_creates_config_file_without_backend(self) -> None:
+        client, runner = make_client([])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            target = Path(temp_dir) / "razer-cooling-pad" / "off-notification.conf"
+            payload = client.write_off_notification_settings(25, 3, 45, path=target)
+
+            self.assertTrue(payload["ok"])
+            self.assertEqual(
+                payload["offNotification"],
+                {"delaySeconds": 25, "count": 3, "repeatSeconds": 45},
+            )
+            self.assertEqual(payload["configPath"], str(target))
+            text = target.read_text(encoding="utf-8")
+            self.assertIn("RAZER_COOLING_PAD_OFF_GRACE_SECONDS=25", text)
+            self.assertIn("RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT=3", text)
+            self.assertIn("RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS=45", text)
+        self.assertEqual(runner.calls, [])
+
+    def test_write_settings_default_path_uses_xdg_config_home(self) -> None:
+        client, _runner = make_client([])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": temp_dir}, clear=True):
+                payload = client.write_off_notification_settings(20, 3, 60)
+                expected = (
+                    Path(temp_dir)
+                    / "razer-cooling-pad"
+                    / "off-notification.conf"
+                )
+                self.assertEqual(payload["configPath"], str(expected))
+                self.assertTrue(expected.is_file())
 
 
 if __name__ == "__main__":

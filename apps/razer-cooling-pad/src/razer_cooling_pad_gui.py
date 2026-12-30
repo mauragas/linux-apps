@@ -9,7 +9,10 @@ Thin GUI over the existing CLI backends that live next to this file
   the one-shot ``set-fan-percent`` / ``set-brightness-percent`` /
   ``set-static-color`` commands
 
-There is no config file and no setting of the daemon's own tunables here.
+The off-notification settings (delay / count / repeat interval for the
+"pad is off" alert) are the one config exception: this GUI writes them to
+an XDG config file that the daemon reads live on every watch tick; the
+daemon's other tunables are not edited here.
 While the profile daemon runs, manual fan % and manual static color stick
 as overrides (thermal boost still floors the fan at 30% under sustained
 heat); with no override the daemon drives 20%/30% and the red-off /
@@ -21,6 +24,7 @@ GTK main loop.
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -57,6 +61,17 @@ PAD_OFF_RGB = (255, 0, 0)
 PAD_ON_RGB = (0, 255, 0)
 # Matches the daemon's own watch poll (WATCH_POLL_SECONDS in the helper).
 AUTO_REFRESH_SECONDS = 5
+
+# "Pad is off" notification settings: defaults and GUI ranges mirror
+# OFF_NOTIFICATION_DEFAULTS / resolve_off_notification_settings() in
+# cooling-pad-hid.py. The daemon reads the config file below live, so
+# applying here takes effect without a service restart; RAZER_COOLING_PAD_*
+# environment variables still override the file.
+OFF_NOTIFICATION_DEFAULTS = {"delaySeconds": 20, "count": 3, "repeatSeconds": 60}
+OFF_NOTIFICATION_MAX_DELAY_SECONDS = 3600
+OFF_NOTIFICATION_MAX_COUNT = 20
+OFF_NOTIFICATION_MAX_REPEAT_SECONDS = 3600
+OFF_NOTIFICATION_CONFIG_BASENAME = "off-notification.conf"
 
 
 # Backend calls normally finish in well under a second, but device
@@ -139,6 +154,84 @@ def clamp_byte(value: float) -> int:
     return max(0, min(255, round(value)))
 
 
+def _clamped_setting(value: object, default: int, minimum: int, maximum: int) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return default
+    return max(minimum, min(maximum, round(value)))
+
+
+def clamp_off_notification_settings(
+    delay_seconds: float, count: float, repeat_seconds: float
+) -> dict[str, int]:
+    """Validate GUI off-notification values into the daemon's setting dict."""
+    return {
+        "delaySeconds": _clamped_setting(
+            delay_seconds,
+            OFF_NOTIFICATION_DEFAULTS["delaySeconds"],
+            0,
+            OFF_NOTIFICATION_MAX_DELAY_SECONDS,
+        ),
+        "count": _clamped_setting(
+            count, OFF_NOTIFICATION_DEFAULTS["count"], 1, OFF_NOTIFICATION_MAX_COUNT
+        ),
+        "repeatSeconds": _clamped_setting(
+            repeat_seconds,
+            OFF_NOTIFICATION_DEFAULTS["repeatSeconds"],
+            0,
+            OFF_NOTIFICATION_MAX_REPEAT_SECONDS,
+        ),
+    }
+
+
+def current_off_notification_settings(thermal_status: JsonDict) -> dict[str, int] | None:
+    """Resolved off-notification settings from a thermal-status payload."""
+    raw = thermal_status.get("offNotification")
+    if not isinstance(raw, dict):
+        return None
+    return {
+        "delaySeconds": _clamped_setting(
+            raw.get("delaySeconds"),
+            OFF_NOTIFICATION_DEFAULTS["delaySeconds"],
+            0,
+            OFF_NOTIFICATION_MAX_DELAY_SECONDS,
+        ),
+        "count": _clamped_setting(
+            raw.get("count"),
+            OFF_NOTIFICATION_DEFAULTS["count"],
+            1,
+            OFF_NOTIFICATION_MAX_COUNT,
+        ),
+        "repeatSeconds": _clamped_setting(
+            raw.get("repeatSeconds"),
+            OFF_NOTIFICATION_DEFAULTS["repeatSeconds"],
+            0,
+            OFF_NOTIFICATION_MAX_REPEAT_SECONDS,
+        ),
+    }
+
+
+def format_off_notification_config(settings: dict[str, int]) -> str:
+    """Config file text the daemon parses (env-var names as keys)."""
+    clamped = clamp_off_notification_settings(
+        settings.get("delaySeconds", OFF_NOTIFICATION_DEFAULTS["delaySeconds"]),
+        settings.get("count", OFF_NOTIFICATION_DEFAULTS["count"]),
+        settings.get("repeatSeconds", OFF_NOTIFICATION_DEFAULTS["repeatSeconds"]),
+    )
+    return (
+        "# Razer Cooling Pad off-notification settings (written by the GUI).\n"
+        "# The daemon reads this file live; RAZER_COOLING_PAD_* environment\n"
+        "# variables (e.g. a systemd drop-in) override these values.\n"
+        f"RAZER_COOLING_PAD_OFF_GRACE_SECONDS={clamped['delaySeconds']}\n"
+        f"RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT={clamped['count']}\n"
+        f"RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS={clamped['repeatSeconds']}\n"
+    )
+
+
+def off_notification_config_path() -> Path:
+    config_home = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(config_home) / "razer-cooling-pad" / OFF_NOTIFICATION_CONFIG_BASENAME
+
+
 @dataclass(frozen=True)
 class CoolingPadClient:
     """Calls the wrapper/helper CLIs that sit next to this file."""
@@ -207,6 +300,26 @@ class CoolingPadClient:
             clamp_byte(green),
             clamp_byte(blue),
         )
+
+    def write_off_notification_settings(
+        self,
+        delay_seconds: float,
+        count: float,
+        repeat_seconds: float,
+        *,
+        path: Path | None = None,
+    ) -> JsonDict:
+        """Persist off-notification settings to the daemon's config file.
+
+        The daemon re-reads the file on every watch tick, so this takes
+        effect live and survives future logins; no helper subprocess (and
+        no device access) is involved.
+        """
+        settings = clamp_off_notification_settings(delay_seconds, count, repeat_seconds)
+        target = path or off_notification_config_path()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(format_off_notification_config(settings), encoding="utf-8")
+        return {"ok": True, "offNotification": settings, "configPath": str(target)}
 
 
 def _safe_payload(work: Callable[[], JsonDict]) -> JsonDict:
@@ -662,7 +775,12 @@ def build_window(client: CoolingPadClient) -> object:
 
     # Controls the user has edited since the last refresh/apply are not
     # overwritten by auto-refresh; applying (or Apply/Shutdown) clears this.
-    dirty = {"fan": False, "brightness": False, "color": False}
+    dirty = {
+        "fan": False,
+        "brightness": False,
+        "color": False,
+        "off_notification": False,
+    }
     updating = {"active": False}
 
     def set_scale(scale: Gtk.Scale, key: str, value: int | None) -> None:
@@ -731,6 +849,18 @@ def build_window(client: CoolingPadClient) -> object:
                 rgba.blue = color[2] / 255
                 rgba.alpha = 1.0
                 color_button.set_rgba(rgba)
+            finally:
+                updating["active"] = False
+
+        # Seed off-notification spins with the daemon's resolved settings
+        # (thermal-status reports config file + environment overrides),
+        # unless the user has edited them since the last refresh/apply.
+        off_settings = current_off_notification_settings(thermal)
+        if off_settings is not None and not dirty["off_notification"]:
+            updating["active"] = True
+            try:
+                for setting_key, spin in off_notification_spins.items():
+                    spin.set_value(off_settings[setting_key])
             finally:
                 updating["active"] = False
 
@@ -873,6 +1003,87 @@ def build_window(client: CoolingPadClient) -> object:
     action_buttons.append(color_apply)
     color_row.append(color_apply)
     content.append(color_row)
+
+    # "Pad is off" notification settings, written to the XDG config file
+    # the daemon reads live (see write_off_notification_settings).
+    off_notification_heading = Gtk.Label(label="Pad-off notification (after login)")
+    off_notification_heading.set_xalign(0)
+    content.append(off_notification_heading)
+
+    off_notification_spins: dict[str, Gtk.SpinButton] = {}
+    off_notification_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+
+    def off_notification_spin(
+        label_text: str, key: str, minimum: int, maximum: int, step: int
+    ) -> Gtk.SpinButton:
+        off_notification_row.append(Gtk.Label(label=label_text))
+        spin = Gtk.SpinButton.new_with_range(minimum, maximum, step)
+        spin.set_digits(0)
+        spin.set_width_chars(6)
+
+        def on_changed(_spin: Gtk.SpinButton) -> None:
+            if not updating["active"]:
+                dirty["off_notification"] = True
+
+        spin.connect("value-changed", on_changed)
+        updating["active"] = True
+        try:
+            spin.set_value(OFF_NOTIFICATION_DEFAULTS[key])
+        finally:
+            updating["active"] = False
+        off_notification_spins[key] = spin
+        off_notification_row.append(spin)
+        return spin
+
+    off_notification_spin(
+        "Delay (s)", "delaySeconds", 0, OFF_NOTIFICATION_MAX_DELAY_SECONDS, 5
+    )
+    off_notification_spin("Times", "count", 1, OFF_NOTIFICATION_MAX_COUNT, 1)
+    off_notification_spin(
+        "Every (s)",
+        "repeatSeconds",
+        0,
+        OFF_NOTIFICATION_MAX_REPEAT_SECONDS,
+        5,
+    )
+
+    def apply_off_notification(_button: Gtk.Button) -> None:
+        settings = clamp_off_notification_settings(
+            off_notification_spins["delaySeconds"].get_value(),
+            off_notification_spins["count"].get_value(),
+            off_notification_spins["repeatSeconds"].get_value(),
+        )
+        try:
+            payload = client.write_off_notification_settings(
+                settings["delaySeconds"],
+                settings["count"],
+                settings["repeatSeconds"],
+            )
+        except OSError as exc:
+            result_label.set_text(f"Pad-off notification: {exc}")
+            return
+        dirty["off_notification"] = False
+        show_result("Pad-off notification", payload)
+
+    off_apply = Gtk.Button(label="Apply")
+    off_apply.connect("clicked", apply_off_notification)
+    action_buttons.append(off_apply)
+    off_notification_row.append(off_apply)
+    content.append(off_notification_row)
+
+    content.append(
+        Gtk.Label(
+            label=(
+                "After login (or the pad turning off), wait Delay seconds, "
+                "then send the 'Cooling pad is off' notification Times times "
+                "every Interval seconds. Applying saves to "
+                "~/.config/razer-cooling-pad/off-notification.conf and takes "
+                "effect immediately; RAZER_COOLING_PAD_* environment "
+                "variables override these values."
+            ),
+            wrap=True,
+        )
+    )
 
     window.present()
     refresh()

@@ -471,6 +471,66 @@ class PadWatchStateMachineTests(unittest.TestCase):
         self.assertEqual(cooling_pad_hid.OFF_NOTIFICATION_COUNT, 3)
         self.assertEqual(cooling_pad_hid.OFF_NOTIFICATION_REPEAT_SECONDS, 60)
 
+    def test_off_notification_config_file_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config_path = root / "razer-cooling-pad" / "off-notification.conf"
+            config_path.parent.mkdir(parents=True)
+            config_path.write_text(
+                "# written by the GUI\n"
+                "RAZER_COOLING_PAD_OFF_GRACE_SECONDS=45\n"
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT=5\n"
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS=junk\n"
+                "RAZER_COOLING_PAD_UNKNOWN=1\n"
+                "not a setting line\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": temp_dir}, clear=True):
+                self.assertEqual(cooling_pad_hid.off_notification_config_path(), config_path)
+                self.assertEqual(
+                    cooling_pad_hid.read_off_notification_config(),
+                    {"delaySeconds": 45, "count": 5},
+                )
+                self.assertEqual(
+                    cooling_pad_hid.resolve_off_notification_settings(),
+                    {"delaySeconds": 45, "count": 5, "repeatSeconds": 60},
+                )
+
+            # Environment overrides the config file; invalid env is ignored.
+            env = {
+                "XDG_CONFIG_HOME": temp_dir,
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT": "2",
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS": "15",
+                "RAZER_COOLING_PAD_OFF_GRACE_SECONDS": "junk",
+            }
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(
+                    cooling_pad_hid.resolve_off_notification_settings(),
+                    {"delaySeconds": 45, "count": 2, "repeatSeconds": 15},
+                )
+
+            # Out-of-range file values are clamped.
+            config_path.write_text(
+                "RAZER_COOLING_PAD_OFF_GRACE_SECONDS=-3\n"
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT=0\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": temp_dir}, clear=True):
+                self.assertEqual(
+                    cooling_pad_hid.read_off_notification_config(),
+                    {"delaySeconds": 0, "count": 1},
+                )
+
+    def test_off_notification_config_missing_file_uses_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": temp_dir}, clear=True):
+                self.assertEqual(cooling_pad_hid.read_off_notification_config(), {})
+                self.assertEqual(
+                    cooling_pad_hid.resolve_off_notification_settings(),
+                    {"delaySeconds": 20, "count": 3, "repeatSeconds": 60},
+                )
+
     def test_thresholds_per_kind(self) -> None:
         exceeds = cooling_pad_hid.reading_exceeds_threshold
         self.assertTrue(exceeds(cooling_pad_hid.ThermalReading("cpu", "Tctl", 80.0)))
@@ -742,6 +802,40 @@ class RunPadWatchTickTests(unittest.TestCase):
         self.assertEqual(state.fan_percent, 0)
         self.assertEqual(notifier.calls, [])
         self.assertEqual(color_calls, [cooling_pad_hid.PAD_OFF_RGB])
+
+    def test_tick_reads_off_notification_settings_from_config_file(self) -> None:
+        # The GUI writes this file; the tick re-reads it live, so custom
+        # delay/count apply without restarting the daemon.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "razer-cooling-pad" / "off-notification.conf"
+            config_path.parent.mkdir(parents=True)
+            config_path.write_text(
+                "RAZER_COOLING_PAD_OFF_GRACE_SECONDS=5\n"
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT=1\n"
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS=10\n",
+                encoding="utf-8",
+            )
+            state = cooling_pad_hid.PadWatchState()
+            notifier = FakeNotifier()
+
+            def tick(now):
+                cooling_pad_hid.run_pad_watch_tick(
+                    state, {"present": False}, now=now,
+                    fan_status_reader=lambda info: {},
+                    readings_reader=lambda: LOW_READINGS, notifier=notifier,
+                    color_writer=lambda r, g, b: None,
+                    state_reader=_fake_state_reader(20),
+                )
+
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": temp_dir}, clear=True):
+                tick(0.0)
+                tick(5.0)
+                self.assertEqual(len(notifier.calls), 1)
+                # File count=1 (not the default 3): no repeats follow.
+                tick(15.0)
+                tick(100.0)
+                self.assertEqual(len(notifier.calls), 1)
+                self.assertEqual(state.initial_count, 1)
 
 
 HOT_BOOST_READINGS = [
@@ -1096,11 +1190,14 @@ class ActualFanStatusTests(unittest.TestCase):
 
 class ThermalStatusTests(unittest.TestCase):
     def test_read_thermal_status_shape(self) -> None:
-        with mock.patch.object(
-            cooling_pad_hid,
-            "read_temperatures",
-            return_value=[cooling_pad_hid.ThermalReading("cpu", "Tctl", 50.04)],
-        ):
+        # Isolate from any real user config file / environment overrides.
+        with tempfile.TemporaryDirectory() as temp_dir, \
+             mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": temp_dir}, clear=True), \
+             mock.patch.object(
+                 cooling_pad_hid,
+                 "read_temperatures",
+                 return_value=[cooling_pad_hid.ThermalReading("cpu", "Tctl", 50.04)],
+             ):
             status = cooling_pad_hid.read_thermal_status({"present": False})
 
         self.assertTrue(status["ok"])
@@ -1114,11 +1211,26 @@ class ThermalStatusTests(unittest.TestCase):
         self.assertEqual(status["thresholds"], {"cpu": 80, "gpu": 80, "ssd": 70})
         self.assertEqual(
             status["offNotification"],
-            {
-                "count": cooling_pad_hid.OFF_NOTIFICATION_COUNT,
-                "delaySeconds": cooling_pad_hid.OFF_GRACE_SECONDS,
-                "repeatSeconds": cooling_pad_hid.OFF_NOTIFICATION_REPEAT_SECONDS,
-            },
+            {"count": 3, "delaySeconds": 20, "repeatSeconds": 60},
+        )
+
+    def test_thermal_status_reports_config_file_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "razer-cooling-pad" / "off-notification.conf"
+            config_path.parent.mkdir(parents=True)
+            config_path.write_text(
+                "RAZER_COOLING_PAD_OFF_GRACE_SECONDS=7\n"
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT=2\n"
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS=9\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": temp_dir}, clear=True), \
+                 mock.patch.object(cooling_pad_hid, "read_temperatures", return_value=[]):
+                status = cooling_pad_hid.read_thermal_status({"present": False})
+
+        self.assertEqual(
+            status["offNotification"],
+            {"count": 2, "delaySeconds": 7, "repeatSeconds": 9},
         )
 
 

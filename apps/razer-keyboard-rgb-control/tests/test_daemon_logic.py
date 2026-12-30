@@ -144,6 +144,95 @@ class TestConfigApply(ControllerTestCase):
         self.assertIn("unreadable", controller.last_error)
 
 
+class TestCustomConfigFile(ControllerTestCase):
+    """Daemon follows the default file's `config_path` pointer live."""
+
+    def _config_with(self, **selection_patch):
+        cfg = config_mod.default_config()
+        cfg["selection"] = {**cfg["selection"], **selection_patch}
+        return cfg
+
+    def test_follows_pointer_switch_and_keeps_last_good(self):
+        client = FakeClient(make_state(make_keyboard()))
+        controller = self.make_controller(client)
+        controller.refresh_backend()
+        controller.maybe_restore()
+        client.calls.clear()
+
+        # GUI points the default file at a custom file (red, 25%).
+        custom_path = str(Path(self.tmp.name) / "backup" / "rgb.json")
+        config_mod.save_config(
+            self._config_with(selectedColorId="red",
+                              selectedBrightnessPercent=25,
+                              selectedBrightnessId="brightness-25"),
+            custom_path)
+        config_mod.write_pointer(custom_path, self.config_path)
+
+        self.assertTrue(controller.sync_effective_path())
+        self.assertEqual(controller.config_path, custom_path)
+        self.assertEqual(controller.selection["selectedColorId"], "red")
+        self.assertIn(("apply_static", "kb-1", 255, 0, 0), client.calls)
+        self.assertIn(("set_brightness", "kb-1", 25), client.calls)
+
+        # No pointer change -> the periodic sync is a no-op.
+        self.assertFalse(controller.sync_effective_path())
+
+        # Custom file becomes corrupt: last-good config kept, not defaults.
+        Path(custom_path).write_text("{broken", encoding="utf-8")
+        self.assertFalse(controller.reload_config())
+        self.assertEqual(controller.selection["selectedColorId"], "red")
+        self.assertIn("unreadable", controller.last_error)
+        self.assertEqual(controller.config_path, custom_path)
+
+        # Fixing the file is picked up again.
+        config_mod.save_config(
+            self._config_with(selectedColorId="blue"), custom_path)
+        self.assertTrue(controller.reload_config())
+        self.assertEqual(controller.selection["selectedColorId"], "blue")
+
+        # Clearing the pointer (default reseeded with settings) switches back.
+        config_mod.save_config(
+            self._config_with(selectedBrightnessPercent=50,
+                              selectedBrightnessId="brightness-50"),
+            self.config_path)
+        client.calls.clear()
+        self.assertTrue(controller.reload_config())
+        self.assertEqual(controller.config_path, self.config_path)
+        self.assertEqual(controller.selection["selectedBrightnessPercent"], 50)
+
+    def test_brightness_sync_targets_custom_and_skips_corrupt(self):
+        # Keyboard readback is 75%; saved default is 100%.
+        client = FakeClient(make_state(make_keyboard(brightness=75)))
+        controller = self.make_controller(client)
+        controller.refresh_backend()
+        controller.maybe_restore()
+
+        custom_path = str(Path(self.tmp.name) / "rgb.json")
+        config_mod.save_config(config_mod.default_config(), custom_path)
+        config_mod.write_pointer(custom_path, self.config_path)
+        self.assertTrue(controller.sync_effective_path())  # path switch
+        self.assertEqual(controller.config_path, custom_path)
+
+        # Idle readback sync lands in the custom file, not the default.
+        controller.refresh_backend()
+        self.assertEqual(controller.selection["selectedBrightnessPercent"], 75)
+        on_custom, _ = config_mod.load_config(custom_path)
+        self.assertEqual(
+            on_custom["selection"]["selectedBrightnessPercent"], 75)
+        on_default, _ = config_mod.load_config(self.config_path)
+        self.assertEqual(
+            on_default["selection"]["selectedBrightnessPercent"], 100)
+
+        # Corrupt custom file: sync must not overwrite it.
+        Path(custom_path).write_text("{broken", encoding="utf-8")
+        self.assertFalse(controller.reload_config())
+        client.state = make_state(make_keyboard(brightness=40))
+        controller.refresh_backend()
+        self.assertEqual(controller.selection["selectedBrightnessPercent"], 40)
+        self.assertEqual(
+            Path(custom_path).read_text(encoding="utf-8"), "{broken")
+
+
 class TestRestore(ControllerTestCase):
     def test_becoming_available_restores_with_retries(self):
         client = FakeClient(make_state())

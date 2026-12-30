@@ -9,7 +9,8 @@ Two pieces, one install:
 
 - **razer-keyboard-rgb-controld** — a `systemd --user` daemon. It is the
   only process talking to OpenRazer over D-Bus. It watches
-  `~/.config/razer-keyboard-rgb-control/config.json` and applies changes
+  `~/.config/razer-keyboard-rgb-control/config.json` (or the custom file
+  its `config_path` pointer names — see Data file below) and applies changes
   live, reapplies the saved preset whenever the keyboard appears
   (boot/login/reconnect), turns the lights off while the session is
   locked or the system suspends/shuts down (back on at unlock, on
@@ -33,6 +34,11 @@ Two pieces, one install:
   custom color, Apply Mode / Reset Mode. Painting applies immediately.
 - Picking a color while Breathe is active keeps Breathe in the new
   color; picking an effect or a mode clears the other.
+- **Data file** (bottom of the window): store all settings in a single
+  JSON file at a path you choose — handy for backups; after a reinstall,
+  set the same path again to restore everything (same feature as
+  mouse-control). Selecting a folder uses
+  `razer-keyboard-rgb-control.json` inside it.
 
 Other OpenRazer devices are shown in the status header but not
 controlled — the editor layout is specific to this keyboard.
@@ -131,6 +137,22 @@ applies valid rewrites live and keeps the last-good state if the file
 becomes unreadable (the error shows in the window and in `status.json`).
 Deleting the file re-seeds the shipped defaults on the next daemon start.
 
+### Data file (custom config location)
+
+The **Data** section at the bottom of the window can point the app at a
+custom file instead: type or pick a path (a folder means
+`razer-keyboard-rgb-control.json` inside it) and press **Set**. The
+default `config.json` then only carries a `config_path` pointer to it
+(plus its last built-in settings snapshot), and all settings live in the
+chosen file from then on — the switch applies immediately in both the
+window and the daemon, no restart. **Clear** returns to built-in storage
+(current settings are copied back into `config.json`; the custom file is
+left untouched). If the custom file is ever unreadable, the app keeps
+working from built-in storage and never overwrites it — fix or replace
+the file, then set the path again. An existing valid file can also be
+adopted as-is (confirm dialog); a missing one is created with the
+current settings.
+
 ## Troubleshooting
 
 - **Keyboard not detected**: check `openrazer-daemon` is running
@@ -172,6 +194,6 @@ kept; delete them to reset to defaults on next install.
 - `src/openrazer.py` — OpenRazer D-Bus client (discovery, effects, custom matrix, USB presence)
 - `src/razer_keyboard_rgb_controld.py` — daemon: config watch, restore-on-connect, USB recovery, lock/suspend lights-off with unlock/resume restore, status snapshot, `--probe`
 - `src/razer_keyboard_rgb_control.py` — GTK4 settings window
-- `src/config.py` — JSON config (atomic writes) + status snapshot IO
+- `src/config.py` — JSON config (atomic writes, `config_path` pointer to a custom data file) + status snapshot IO
 - `src/presets.py`, `src/selection_state.py`, `src/matrix_layout.py`, `src/keyboard_layout.py`, `src/color_utils.py`, `src/lighting_restore.py`, `src/backend_state.py` — presets, selection state, matrix/keyboard layout and lighting-resolution logic
 - `packaging/` — `.desktop` entry, icon, daemon service template

@@ -4,7 +4,10 @@
 The window never talks to OpenRazer itself: every action rewrites
 ~/.config/razer-keyboard-rgb-control/config.json (atomically) and the
 daemon applies it live, reporting back through the status snapshot in
-~/.local/state/razer-keyboard-rgb-control/status.json.
+~/.local/state/razer-keyboard-rgb-control/status.json. By default the
+config is that file; the Data section at the bottom can point it at a
+custom file instead (the default file then only holds the `config_path`
+pointer — see config.py), like mouse-control.
 """
 
 from __future__ import annotations
@@ -302,7 +305,28 @@ else:
 
 def build_window(application=None):
     """Build the GTK window. Caller must have HAVE_GUI checked."""
-    cfg, _mtime = config_mod.load_config()
+    # Custom config file (Data section below): while a `config_path`
+    # pointer is set the pointed-at file holds all settings. A corrupt
+    # custom file is blocked mode (like mouse-control/sticky-notes):
+    # never overwrite it; work from built-in storage until the user
+    # fixes/replaces the file or clears the setting.
+    custom_path = config_mod.read_pointer()
+    data_blocked = False
+    if custom_path:
+        exists, valid, _err = config_mod.probe_config_file(custom_path)
+        if exists and not valid:
+            data_blocked = True
+            data_path = config_mod.CONFIG_PATH
+        else:
+            data_path = custom_path
+    else:
+        data_path = config_mod.CONFIG_PATH
+    cfg, _mtime = config_mod.load_config(data_path)
+    data_state = {
+        "custom_path": custom_path,
+        "blocked": data_blocked,
+        "config_path": data_path,
+    }
     state = {
         "editor_mode_id": (cfg["selection"].get("selectedModeId")
                            or PROGRAMMER_MODE_PRESETS[0]["id"]),
@@ -388,7 +412,15 @@ def build_window(application=None):
     def save_and_refresh(patch=None):
         if patch:
             cfg["selection"] = {**cfg["selection"], **patch}
-        saved = config_mod.save_config(cfg)
+        if data_state["blocked"]:
+            # Built-in fallback while the custom file is unreadable: save
+            # to the default file, then restore the pointer in it (the
+            # save strips it) so the custom path is not lost.
+            saved = config_mod.save_config(cfg, config_mod.CONFIG_PATH)
+            if data_state["custom_path"]:
+                config_mod.write_pointer(data_state["custom_path"])
+        else:
+            saved = config_mod.save_config(cfg, data_state["config_path"])
         cfg.clear()
         cfg.update(saved)
         refresh_selection_ui()
@@ -671,6 +703,247 @@ def build_window(application=None):
         brightness_presets_row.append(button)
     content.append(brightness_presets_row)
 
+    # -- Data (custom config file) --------------------------------------------
+    # Mirrors mouse-control's Data group: all settings in one JSON file at
+    # a user-chosen path (handy for backups; re-Set the same path after a
+    # reinstall to restore). The path itself is the `config_path` pointer
+    # in the default file (config.py); switching is live for both this UI
+    # and the daemon, no restart.
+    data_group = Adw.PreferencesGroup(
+        title="Data",
+        description="Store all keyboard settings in a single file — handy "
+                    "for backups. After a reinstall, set the same path "
+                    "again to restore everything. Selecting a folder "
+                    "uses razer-keyboard-rgb-control.json inside it.")
+    data_row = Adw.ActionRow(title="Config File")
+    data_entry = Gtk.Entry(
+        text=data_state["custom_path"],
+        width_chars=30,
+        placeholder_text="No file — built-in storage",
+        tooltip_text="Path to the JSON config file, or a folder "
+                     "containing razer-keyboard-rgb-control.json")
+    data_entry.set_hexpand(True)
+    data_entry.set_valign(Gtk.Align.CENTER)
+    data_entry.connect("changed", lambda *_a: _sync_data_set_sensitivity())
+    data_entry.connect("activate", lambda *_a: _apply_data_path(data_entry.get_text()))
+    data_row.add_suffix(data_entry)
+
+    choose_button = Gtk.MenuButton(
+        icon_name="folder-open-symbolic",
+        tooltip_text="Choose Folder or File…",
+        valign=Gtk.Align.CENTER)
+    choose_button.add_css_class("flat")
+    choose_popover = Gtk.Popover()
+    choose_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    choose_box.set_margin_top(6)
+    choose_box.set_margin_bottom(6)
+    choose_box.set_margin_start(6)
+    choose_box.set_margin_end(6)
+    choose_folder_button = Gtk.Button(
+        label="Choose Folder…",
+        tooltip_text="Use razer-keyboard-rgb-control.json in the "
+                     "selected folder")
+    choose_folder_button.add_css_class("flat")
+    choose_file_button = Gtk.Button(
+        label="Choose Existing File…",
+        tooltip_text="Pick a config file to restore from")
+    choose_file_button.add_css_class("flat")
+    choose_folder_button.connect(
+        "clicked", lambda _b: _choose_data_path(choose_popover, folder=True))
+    choose_file_button.connect(
+        "clicked", lambda _b: _choose_data_path(choose_popover, folder=False))
+    choose_box.append(choose_folder_button)
+    choose_box.append(choose_file_button)
+    choose_popover.set_child(choose_box)
+    choose_button.set_popover(choose_popover)
+    data_row.add_suffix(choose_button)
+
+    data_set_btn = Gtk.Button(
+        label="Set", tooltip_text="Use this config file",
+        valign=Gtk.Align.CENTER)
+    data_set_btn.add_css_class("flat")
+    data_set_btn.connect(
+        "clicked", lambda _b: _apply_data_path(data_entry.get_text()))
+    data_row.add_suffix(data_set_btn)
+
+    data_clear_btn = Gtk.Button(
+        label="Clear", tooltip_text="Stop using the config file",
+        valign=Gtk.Align.CENTER)
+    data_clear_btn.add_css_class("flat")
+    data_clear_btn.connect("clicked", lambda _b: _apply_data_path(""))
+    data_row.add_suffix(data_clear_btn)
+
+    data_group.add(data_row)
+    content.append(data_group)
+
+    def _refresh_data_row():
+        if data_state["blocked"]:
+            data_row.set_subtitle(
+                "The config file is unreadable — using built-in storage. "
+                "Fix or replace the file, then set the path again.")
+        elif data_state["custom_path"]:
+            data_row.set_subtitle(
+                "All keyboard settings are stored in this file.")
+        else:
+            data_row.set_subtitle(
+                "Not using a config file — settings are kept in the "
+                "built-in file.")
+        data_clear_btn.set_visible(bool(data_state["custom_path"]))
+        if not data_entry.has_focus():
+            data_entry.set_text(data_state["custom_path"])
+        _sync_data_set_sensitivity()
+
+    def _sync_data_set_sensitivity():
+        data_set_btn.set_sensitive(
+            data_state["blocked"]
+            or config_mod.resolve_config_path(data_entry.get_text())
+            != data_state["custom_path"])
+
+    def _choose_data_path(popover, folder=False):
+        popover.popdown()
+        dialog = Gtk.FileDialog(
+            title="Choose Folder" if folder else "Choose Config File",
+            accept_label="Select")
+
+        def _done(_dlg, result, _user_data=None):
+            # GtkFileDialog async callbacks get (dialog, result, user_data)
+            # from PyGObject — a 2-arg def raises TypeError and the choice
+            # is silently lost (entry never filled, Set stays disabled).
+            try:
+                picked = (dialog.select_folder_finish(result) if folder
+                          else dialog.open_finish(result))
+            except GLib.Error:
+                return  # chooser cancelled/dismissed; keep entry as-is
+            except Exception:
+                print("file chooser failed")
+                return
+            path = picked.get_path()
+            if path:
+                data_entry.set_text(config_mod.resolve_config_path(path))
+                _sync_data_set_sensitivity()
+
+        if folder:
+            dialog.select_folder(window, None, _done, None)
+        else:
+            dialog.open(window, None, _done, None)
+
+    def _show_data_dialog(title, body, confirm_label=None,
+                          destructive=False, on_confirm=None):
+        """One-shot confirm/info dialog (Adw.AlertDialog where available,
+        Adw.MessageDialog otherwise — same response-id protocol)."""
+        if hasattr(Adw, "AlertDialog"):
+            dlg = Adw.AlertDialog.new(title, body)
+        else:
+            dlg = Adw.MessageDialog.new(window, title, body)
+        if confirm_label:
+            dlg.add_response("cancel", "Cancel")
+            dlg.add_response("confirm", confirm_label)
+            if destructive:
+                dlg.set_response_appearance(
+                    "confirm", Adw.ResponseAppearance.DESTRUCTIVE)
+            dlg.set_default_response("cancel")
+            dlg.set_close_response("cancel")
+        else:
+            dlg.add_response("ok", "OK")
+            dlg.set_default_response("ok")
+            dlg.set_close_response("ok")
+
+        def _response(_dlg, response):
+            if response == "confirm" and on_confirm is not None:
+                on_confirm()
+
+        dlg.connect("response", _response)
+        dlg.present(window)
+
+    def _data_error_dialog(target, error):
+        _show_data_dialog(
+            "Cannot Use This File",
+            "“{}” is not a valid Razer Keyboard RGB config file ({}). "
+            "Nothing was changed.".format(target, error or "invalid format"))
+
+    def _apply_data_path(entered):
+        target = config_mod.resolve_config_path(entered)
+        if target == data_state["custom_path"] and not data_state["blocked"]:
+            return
+        if not target:
+            _show_data_dialog(
+                "Stop Using the Config File?",
+                "Keyboard settings will be stored in the built-in location "
+                "again. The config file itself is left untouched, and "
+                "changes made from now on will not be written to it.",
+                "Use Built-in Storage", destructive=True,
+                on_confirm=_clear_data_path)
+            return
+        exists, valid, error = config_mod.probe_config_file(target)
+        if exists and not valid:
+            _data_error_dialog(target, error)
+            return
+        if exists:
+            _show_data_dialog(
+                "Use This Config File?",
+                "“{}” will replace the settings currently loaded (their "
+                "copies in the old location are kept). Applies immediately "
+                "— no restart needed.".format(target),
+                "Use File", destructive=True,
+                on_confirm=lambda: _use_existing_data_file(target))
+            return
+        _show_data_dialog(
+            "Create Config File?",
+            "“{}” does not exist yet. It will be created with your "
+            "current settings.".format(target),
+            "Create", on_confirm=lambda: _create_data_file(target))
+
+    def _use_existing_data_file(target):
+        try:
+            config_mod.write_pointer(target)
+        except OSError as exc:
+            _data_error_dialog(target, str(exc))
+            return
+        data_state["custom_path"] = target
+        data_state["config_path"] = target
+        data_state["blocked"] = False
+        fresh, _mtime = config_mod.load_config(target)
+        cfg.clear()
+        cfg.update(fresh)
+        refresh_selection_ui()
+        _refresh_data_row()
+
+    def _create_data_file(target):
+        try:
+            # Seed the target first, then the pointer: the daemon must
+            # never see a pointer to a missing file.
+            saved = config_mod.save_config(cfg, target)
+            config_mod.write_pointer(target)
+        except OSError as exc:
+            _data_error_dialog(target, str(exc))
+            return
+        cfg.clear()
+        cfg.update(saved)
+        data_state["custom_path"] = target
+        data_state["config_path"] = target
+        data_state["blocked"] = False
+        _refresh_data_row()
+
+    def _clear_data_path():
+        # One atomic replace of the default file: current settings, no
+        # pointer key — seed + unpointer in a single step for the daemon.
+        try:
+            saved = config_mod.save_config(cfg, config_mod.CONFIG_PATH)
+        except OSError as exc:
+            _show_data_dialog(
+                "Cannot Use Built-in Storage",
+                "Writing {} failed ({}). Nothing was changed.".format(
+                    config_mod.CONFIG_PATH, exc))
+            return
+        cfg.clear()
+        cfg.update(saved)
+        data_state["custom_path"] = ""
+        data_state["config_path"] = config_mod.CONFIG_PATH
+        data_state["blocked"] = False
+        _refresh_data_row()
+
+    _refresh_data_row()
+
     def _brightness_apply_now():
         state["brightness_timer"] = None
         state["brightness_dirty"] = False
@@ -733,7 +1006,7 @@ def build_window(application=None):
     def _refresh_all(_button=None):
         refresh_status()
         if not state["brightness_dirty"]:
-            fresh, _mtime = config_mod.load_config()
+            fresh, _mtime = config_mod.load_config(data_state["config_path"])
             cfg.clear()
             cfg.update(fresh)
             refresh_selection_ui()

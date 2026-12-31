@@ -19,7 +19,11 @@ import {
   Style,
   type ToolbarButtonId,
 } from "./util.js";
-import { CHECKBOX_INDENT_PX, WriteableStickyNote } from "./view.js";
+import {
+  CHECKBOX_INDENT_PX,
+  TITLE_SCALE,
+  WriteableStickyNote,
+} from "./view.js";
 
 interface WindowSignals extends Adw.ApplicationWindow.SignalSignatures {
   "deleted": (uuid: string) => void;
@@ -247,6 +251,8 @@ export class Window extends Adw.ApplicationWindow {
    * a huge thin note), and the height is the Pango layout height at
    * that width plus the text margins and this window's non-text
    * chrome (header/footer bars), measured from current allocations.
+   * The layout replays the title tag's scale/weight on the first
+   * line so titled notes are not under-sized.
    * The 120 floor must stay in sync with the schema range minimum,
    * preferences.ts, and ARRANGE_MIN_PX in geometry.js.
    */
@@ -261,6 +267,28 @@ export class Window extends Adw.ApplicationWindow {
     preferred_width = Math.max(MIN_PX, preferred_width);
 
     const layout = this._text.create_pango_layout(this._text.buffer.text);
+    // The plain layout knows nothing of buffer tags, so replay the
+    // one tag that changes metrics enough to matter: a title first
+    // line is bold and TITLE_SCALE larger (see title_tag in view.ts).
+    // Without this the estimate under-sizes titled notes and they
+    // scroll after arranging. Other tags (bold/italic/underline,
+    // zero-width checkbox prefixes) shift the estimate by a pixel
+    // or two at most and stay unmodelled. Attribute indices are
+    // UTF-8 byte offsets, hence TextEncoder rather than .length.
+    if (this.view.first_line_is_title()) {
+      const first_line = this._text.buffer.text.split("\n")[0];
+      const byte_len = new TextEncoder().encode(first_line).length;
+      const attrs = new Pango.AttrList();
+      const scale_attr = Pango.attr_scale_new(TITLE_SCALE);
+      scale_attr.start_index = 0;
+      scale_attr.end_index = byte_len;
+      const weight_attr = Pango.attr_weight_new(Pango.Weight.BOLD);
+      weight_attr.start_index = 0;
+      weight_attr.end_index = byte_len;
+      attrs.insert(scale_attr);
+      attrs.insert(weight_attr);
+      layout.set_attributes(attrs);
+    }
     const [natural_width] = layout.get_size();
     const target_text_width = Math.min(
       preferred_width,

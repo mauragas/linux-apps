@@ -57,8 +57,10 @@ export const CHECKBOX_INDENT_PX = 26;
 
 // Relative size of the first line ("title", see title_tag below).
 // A scale factor, not an absolute size, so the title stays
-// proportional to the user's custom `font` setting.
-const TITLE_SCALE = 1.2;
+// proportional to the user's custom `font` setting. Exported for
+// Window.natural_content_size(), which replays the same scale on a
+// plain Pango layout when estimating arranged window sizes.
+export const TITLE_SCALE = 1.2;
 
 interface CheckboxLine {
   indent: string;

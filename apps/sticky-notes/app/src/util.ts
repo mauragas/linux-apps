@@ -334,6 +334,120 @@ export function parse_style_colors(value: string, style: Style): StyleColors {
 }
 
 // ---------------------------------------------------------------------------
+// Note toolbar layout (Preferences > Note Toolbar)
+//
+// The buttons at the bottom of a note window, named by their window
+// action ids (bold/italic/underline/strikethrough from view.ts,
+// checkbox-list/ordered-list from window.ts). `toolbar-buttons`
+// stores them comma-separated in bar order, a "!" prefix marking a
+// hidden button. DEFAULT_TOOLBAR_LAYOUT must stay in sync with the
+// schema default.
+
+export const TOOLBAR_BUTTON_IDS = [
+  "bold",
+  "italic",
+  "underline",
+  "strikethrough",
+  "checkbox-list",
+  "ordered-list",
+] as const;
+export type ToolbarButtonId = (typeof TOOLBAR_BUTTON_IDS)[number];
+
+export const DEFAULT_TOOLBAR_LAYOUT =
+  "checkbox-list,ordered-list,bold,italic,underline,strikethrough";
+
+export interface ToolbarButtonLayoutEntry {
+  id: ToolbarButtonId;
+  visible: boolean;
+}
+
+export const TOOLBAR_BUTTON_ICONS: Record<ToolbarButtonId, string> = {
+  "bold": "format-text-bold-symbolic",
+  "italic": "format-text-italic-symbolic",
+  "underline": "format-text-underline-symbolic",
+  "strikethrough": "format-text-strikethrough-symbolic",
+  "checkbox-list": "format-text-checkbox-list-symbolic",
+  "ordered-list": "format-text-ordered-list-symbolic",
+};
+
+export function toolbar_button_label(id: ToolbarButtonId): string {
+  switch (id) {
+    case "bold":
+      return _("Bold");
+    case "italic":
+      return _("Italic");
+    case "underline":
+      return _("Underline");
+    case "strikethrough":
+      return _("Strikethrough");
+    case "checkbox-list":
+      return _("Checkbox List");
+    case "ordered-list":
+      return _("Ordered List");
+  }
+}
+
+/**
+ * Parse a `toolbar-buttons` value into a layout holding every button
+ * id exactly once. The value can come from a hand-edited data file or
+ * `gsettings set`, so unknown ids and later duplicates are dropped
+ * (first occurrence wins, including its visibility) and missing ids
+ * are appended visible, in canonical TOOLBAR_BUTTON_IDS order.
+ */
+export function parse_toolbar_layout(
+  value: string,
+): ToolbarButtonLayoutEntry[] {
+  const entries: ToolbarButtonLayoutEntry[] = [];
+  const seen = new Set<ToolbarButtonId>();
+  for (const raw of value.split(",")) {
+    const token = raw.trim();
+    if (!token) continue;
+    const visible = !token.startsWith("!");
+    const id = (visible ? token : token.slice(1).trim()) as ToolbarButtonId;
+    if (!(TOOLBAR_BUTTON_IDS as readonly string[]).includes(id)) continue;
+    if (seen.has(id)) continue;
+    seen.add(id);
+    entries.push({ id, visible });
+  }
+  for (const id of TOOLBAR_BUTTON_IDS) {
+    if (!seen.has(id)) entries.push({ id, visible: true });
+  }
+  return entries;
+}
+
+export const DEFAULT_TOOLBAR_LAYOUT_ENTRIES = parse_toolbar_layout(
+  DEFAULT_TOOLBAR_LAYOUT,
+);
+
+/** Serialize a layout for the `toolbar-buttons` setting (`!` = hidden). */
+export function serialize_toolbar_layout(
+  entries: ToolbarButtonLayoutEntry[],
+): string {
+  return entries.map((entry) => entry.visible ? entry.id : `!${entry.id}`)
+    .join(",");
+}
+
+/** Current configured toolbar layout (schema default when unreadable). */
+export function get_toolbar_layout(): ToolbarButtonLayoutEntry[] {
+  try {
+    return parse_toolbar_layout(settings.get_string("toolbar-buttons"));
+  } catch {
+    return parse_toolbar_layout(DEFAULT_TOOLBAR_LAYOUT);
+  }
+}
+
+export function set_toolbar_layout(entries: ToolbarButtonLayoutEntry[]) {
+  try {
+    settings.set_string(
+      "toolbar-buttons",
+      serialize_toolbar_layout(entries),
+    );
+  } catch (error) {
+    console.error(error);
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Settings snapshot for the single-file data store (see store.ts)
 //
 // The portable user configuration persisted inside the shared JSON file.
@@ -365,6 +479,7 @@ const SNAPSHOT_INT_KEYS = [
 ] as const;
 const SNAPSHOT_STRING_KEYS = [
   "font",
+  "toolbar-buttons",
   ...customizable_styles.map((style) => style_color_key(style)),
 ] as const;
 

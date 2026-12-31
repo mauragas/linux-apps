@@ -10,7 +10,15 @@ import { find } from "linkifyjs";
 
 import { Application } from "./application.js";
 import { StyleSelector } from "./styleselector.js";
-import { confirm_delete, Note, settings, setStyleClass, Style } from "./util.js";
+import {
+  confirm_delete,
+  get_toolbar_layout,
+  Note,
+  settings,
+  setStyleClass,
+  Style,
+  type ToolbarButtonId,
+} from "./util.js";
 import { CHECKBOX_INDENT_PX, WriteableStickyNote } from "./view.js";
 
 interface WindowSignals extends Adw.ApplicationWindow.SignalSignatures {
@@ -30,6 +38,9 @@ export class Window extends Adw.ApplicationWindow {
   declare _underline_button: Gtk.ToggleButton;
   declare _italic_button: Gtk.ToggleButton;
   declare _strikethrough_button: Gtk.ToggleButton;
+  declare _checkbox_button: Gtk.Button;
+  declare _ordered_button: Gtk.Button;
+  declare _toolbar: Gtk.Box;
   declare _action_button: Gtk.ToggleButton;
   declare _action_revealer: Gtk.Revealer;
 
@@ -55,6 +66,11 @@ export class Window extends Adw.ApplicationWindow {
   checkbox_frame_clock: Gdk.FrameClock | null = null;
 
   selector: StyleSelector;
+
+  // Settings handler for live toolbar-layout updates; disconnected
+  // on close-request (see constructor) so closed windows don't keep
+  // applying layouts to dead widgets.
+  toolbar_layout_handler = 0;
 
   note: Note;
   deleted = false;
@@ -86,6 +102,10 @@ export class Window extends Adw.ApplicationWindow {
     );
 
     this.connect("close-request", () => {
+      if (this.toolbar_layout_handler) {
+        settings.disconnect(this.toolbar_layout_handler);
+        this.toolbar_layout_handler = 0;
+      }
       if (this.checkbox_position_idle) {
         GLib.source_remove(this.checkbox_position_idle);
         this.checkbox_position_idle = 0;
@@ -182,6 +202,14 @@ export class Window extends Adw.ApplicationWindow {
     this.attach_checkbox_frame_clock();
 
     this.add_actions();
+
+    // Bottom-bar order/visibility (Preferences > Note Toolbar),
+    // applied live while this window is open.
+    this.apply_toolbar_layout();
+    this.toolbar_layout_handler = settings.connect(
+      "changed::toolbar-buttons",
+      () => this.apply_toolbar_layout(),
+    );
 
     this.selector = new StyleSelector({ style: note.style });
     this.selector.connect("style-changed", (_selector: StyleSelector, style: Style) => {
@@ -492,6 +520,32 @@ export class Window extends Adw.ApplicationWindow {
     this.add_action(ordered_action);
   }
 
+  // Reorder/hide the bottom-bar buttons per the `toolbar-buttons`
+  // setting. Hidden buttons keep their place in the box sequence, so
+  // re-showing one lands where Preferences put it; when every button
+  // is hidden the whole bar collapses.
+  apply_toolbar_layout() {
+    const buttons: Record<ToolbarButtonId, Gtk.Widget> = {
+      "bold": this._bold_button,
+      "italic": this._italic_button,
+      "underline": this._underline_button,
+      "strikethrough": this._strikethrough_button,
+      "checkbox-list": this._checkbox_button,
+      "ordered-list": this._ordered_button,
+    };
+
+    let previous: Gtk.Widget | null = null;
+    let any_visible = false;
+    for (const entry of get_toolbar_layout()) {
+      const button = buttons[entry.id];
+      button.visible = entry.visible;
+      if (entry.visible) any_visible = true;
+      this._toolbar.reorder_child_after(button, previous);
+      previous = button;
+    }
+    this._toolbar.visible = any_visible;
+  }
+
   set_style(style: Style, is_init = false) {
     setStyleClass(this._container, style);
     if (!is_init) this.note.modified_date = new Date();
@@ -518,6 +572,9 @@ GObject.registerClass(
       "underline_button",
       "italic_button",
       "strikethrough_button",
+      "checkbox_button",
+      "ordered_button",
+      "toolbar",
       "menu_button",
       "action_revealer",
       "action_button",

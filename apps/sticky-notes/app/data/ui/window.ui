@@ -85,11 +85,27 @@
           </object>
         </child>
         <child type="bottom">
-          <object class="GtkBox">
+          <object class="GtkBox" id="toolbar">
             <property name="valign">end</property>
             <style>
               <class name="toolbar" />
             </style>
+            <child>
+              <object class="GtkButton" id="checkbox_button">
+                <property name="icon-name">format-text-checkbox-list-symbolic</property>
+                <property name="action-name">win.checkbox-list</property>
+                <property name="focus-on-click">false</property>
+                <property name="tooltip-text" translatable="yes">Checkbox List</property>
+              </object>
+            </child>
+            <child>
+              <object class="GtkButton" id="ordered_button">
+                <property name="icon-name">format-text-ordered-list-symbolic</property>
+                <property name="action-name">win.ordered-list</property>
+                <property name="focus-on-click">false</property>
+                <property name="tooltip-text" translatable="yes">Ordered List</property>
+              </object>
+            </child>
             <child>
               <object class="GtkToggleButton" id="bold_button">
                 <property name="icon-name">format-text-bold-symbolic</property>
@@ -120,22 +136,6 @@
                 <property name="action-name">win.strikethrough</property>
                 <property name="focus-on-click">false</property>
                 <property name="tooltip-text" translatable="yes">Strikethrough</property>
-              </object>
-            </child>
-            <child>
-              <object class="GtkButton" id="checkbox_button">
-                <property name="icon-name">format-text-checkbox-list-symbolic</property>
-                <property name="action-name">win.checkbox-list</property>
-                <property name="focus-on-click">false</property>
-                <property name="tooltip-text" translatable="yes">Checkbox List</property>
-              </object>
-            </child>
-            <child>
-              <object class="GtkButton" id="ordered_button">
-                <property name="icon-name">format-text-ordered-list-symbolic</property>
-                <property name="action-name">win.ordered-list</property>
-                <property name="focus-on-click">false</property>
-                <property name="tooltip-text" translatable="yes">Ordered List</property>
               </object>
             </child>
           </object>

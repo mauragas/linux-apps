@@ -16,8 +16,13 @@ import {
 } from "./store.js";
 import {
   customizable_styles,
+  DEFAULT_TOOLBAR_LAYOUT,
+  get_toolbar_layout,
   Note,
   parse_style_colors,
+  parse_toolbar_layout,
+  serialize_toolbar_layout,
+  set_toolbar_layout,
   settings,
   STYLE_COLOR_DEFAULTS,
   STYLE_COLOR_FIELDS,
@@ -25,6 +30,9 @@ import {
   StyleColors,
   style_color_key,
   styles,
+  TOOLBAR_BUTTON_ICONS,
+  toolbar_button_label,
+  type ToolbarButtonLayoutEntry,
 } from "./util.js";
 
 const APP_ID = "io.github.mauragas.sticky-notes";
@@ -492,6 +500,128 @@ export function show_preferences_window(application: Application) {
   text_group.add(font_row);
 
   page.add(text_group);
+
+  // -- Note Toolbar ---------------------------------------------------------
+
+  const toolbar_group = new Adw.PreferencesGroup({
+    title: _("Note Toolbar"),
+    description: _(
+      "Order and visibility of the buttons at the bottom of a note window. Changes apply immediately.",
+    ),
+  });
+
+  let toolbar_layout: ToolbarButtonLayoutEntry[] = get_toolbar_layout();
+  let toolbar_updating = false;
+  const toolbar_rows: Adw.ActionRow[] = [];
+
+  const write_toolbar_layout = () => {
+    toolbar_updating = true;
+    set_toolbar_layout(toolbar_layout);
+    toolbar_updating = false;
+  };
+
+  const rebuild_toolbar_rows = () => {
+    for (const row of toolbar_rows) toolbar_group.remove(row);
+    toolbar_rows.length = 0;
+
+    toolbar_layout.forEach((entry, index) => {
+      const row = new Adw.ActionRow({
+        title: toolbar_button_label(entry.id),
+      });
+      row.add_prefix(
+        new Gtk.Image({ icon_name: TOOLBAR_BUTTON_ICONS[entry.id] }),
+      );
+
+      const up_button = new Gtk.Button({
+        icon_name: "go-up-symbolic",
+        tooltip_text: _("Move Up"),
+        sensitive: index > 0,
+        valign: Gtk.Align.CENTER,
+        css_classes: ["flat"],
+      });
+      up_button.connect("clicked", () => {
+        if (index === 0) return;
+        const above = toolbar_layout[index - 1];
+        toolbar_layout[index - 1] = toolbar_layout[index];
+        toolbar_layout[index] = above;
+        write_toolbar_layout();
+        rebuild_toolbar_rows();
+      });
+      row.add_suffix(up_button);
+
+      const down_button = new Gtk.Button({
+        icon_name: "go-down-symbolic",
+        tooltip_text: _("Move Down"),
+        sensitive: index < toolbar_layout.length - 1,
+        valign: Gtk.Align.CENTER,
+        css_classes: ["flat"],
+      });
+      down_button.connect("clicked", () => {
+        if (index >= toolbar_layout.length - 1) return;
+        const below = toolbar_layout[index + 1];
+        toolbar_layout[index + 1] = toolbar_layout[index];
+        toolbar_layout[index] = below;
+        write_toolbar_layout();
+        rebuild_toolbar_rows();
+      });
+      row.add_suffix(down_button);
+
+      const show_switch = new Gtk.Switch({
+        active: entry.visible,
+        tooltip_text: _("Show Button"),
+        valign: Gtk.Align.CENTER,
+      });
+      show_switch.connect("notify::active", () => {
+        if (toolbar_updating) return;
+        entry.visible = show_switch.active;
+        write_toolbar_layout();
+      });
+      row.add_suffix(show_switch);
+
+      toolbar_group.add(row);
+      toolbar_rows.push(row);
+    });
+  };
+  rebuild_toolbar_rows();
+
+  const toolbar_changed_id = settings.connect(
+    "changed::toolbar-buttons",
+    () => {
+      if (toolbar_updating) return;
+      const incoming = get_toolbar_layout();
+      // Our own writes also land here if the signal arrives after
+      // the guard cleared; an unchanged layout needs no rebuild.
+      if (
+        serialize_toolbar_layout(incoming) ===
+        serialize_toolbar_layout(toolbar_layout)
+      ) {
+        return;
+      }
+      toolbar_layout = incoming;
+      rebuild_toolbar_rows();
+    },
+  );
+  cleanups.push(() => settings.disconnect(toolbar_changed_id));
+
+  // Fresh entries: the shared default objects must never be mutated
+  // by the visibility switches above.
+  const toolbar_reset_row = new Adw.ActionRow({
+    title: _("Reset to Default Order"),
+  });
+  const toolbar_reset_button = new Gtk.Button({
+    label: _("Reset"),
+    valign: Gtk.Align.CENTER,
+    css_classes: ["flat"],
+  });
+  toolbar_reset_button.connect("clicked", () => {
+    toolbar_layout = parse_toolbar_layout(DEFAULT_TOOLBAR_LAYOUT);
+    write_toolbar_layout();
+    rebuild_toolbar_rows();
+  });
+  toolbar_reset_row.add_suffix(toolbar_reset_button);
+  toolbar_group.add(toolbar_reset_row);
+
+  page.add(toolbar_group);
 
   // -- Startup ------------------------------------------------------------
 

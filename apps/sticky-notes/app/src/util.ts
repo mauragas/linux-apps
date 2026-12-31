@@ -717,7 +717,7 @@ export const font_css = (font: string) => {
 
   const family = desc.get_family();
   if (family) {
-    const escaped_family = family.replaceAll("'", "\\'");
+    const escaped_family = family.replaceAll("'", String.raw`\'`);
     rules.push(`font-family: '${escaped_family}';`);
   }
   const size = desc.get_size();

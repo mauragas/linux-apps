@@ -335,7 +335,7 @@ class AbstractStickyNote extends Gtk.TextView {
     // GtkStyleContext.lookup_color is deprecated since GTK 4.10 with
     // no replacement for resolving CSS named colors (it is only
     // slated for removal in GTK 5), so keep using it on GTK 4.
-    const [found, color] = this.get_style_context().lookup_color(color_name);
+    const [found, color] = this.get_style_context().lookup_color(color_name); // NOSONAR(S1874) intentional, see rationale above
     this.link_tag.foreground = found ? color.to_string() : "#0000ff";
   }
 

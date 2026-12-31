@@ -32,23 +32,28 @@ commands apply.
 ## Procedure
 
 ### 1. Baseline first
+
 Run the app's existing checks before changes (commands in its README):
 build, test suite, typecheck/lint. Note pre-existing failures so they are not
 mistaken for regressions later.
 
 ### 2. Build + stage a sandbox install (Meson/GJS example)
+
 ```bash
 meson compile -C apps/<app>/app/_build
 rm -rf /tmp/<app>-dest
 DESTDIR=/tmp/<app>-dest meson install -C apps/<app>/app/_build
 ```
+
 Meson bakes the configure `--prefix` into launchers (e.g. GJS
 `imports.package.init` prefix). If you stage with DESTDIR, fix the staged
 launcher's prefix with `sed -i 's|<real-prefix>|/tmp/<app>-dest<real-prefix>|g'`.
 Other stacks: follow the app README's build; stage into `/tmp` the same way.
 
 ### 3. Isolated runner script
+
 Write a small runner that owns the fake display, bus, and dirs:
+
 ```bash
 #!/bin/bash
 export DISPLAY=:99
@@ -61,46 +66,57 @@ dbus-run-session -- bash -c '
   [ -n "$TEST_DATAFILE" ] && gsettings set <app-id> data-file-path "$TEST_DATAFILE"
   exec <staged-binary>' >>/tmp/<app>.log 2>&1
 ```
+
 Start `Xvfb :99 -screen 0 1280x900x24` in the same script and kill both on exit
 (`trap`). Keep app output in a log file — portal/fuse/libEGL-DRI3 warnings on a
 private bus under Xvfb are environmental noise, not app failures.
 
 ### 4. Launch and activate deterministically
+
 A `Gtk.Application` may not map windows until activated. Find its pid, read
 the bus address from `/proc/<pid>/environ`, then:
+
 ```bash
 gdbus call --address "$BUS" --dest <app-id> \
   --object-path /<app-id-with-dots-as-slashes-and-hyphens-as-underscores> \
   --method org.gtk.Application.Activate "{}"
 # e.g. io.github.mauragas.sticky-notes -> /io/github/mauragas/sticky_notes
 ```
+
 Object paths use `_` where the app id has `-`.
 
 ### 5. Pick windows by pid + name, every time
+
 ```bash
 for id in $(xdotool search --onlyvisible --name ".*" 2>/dev/null); do
-  [ "$(xdotool getwindowpid $id 2>/dev/null)" = "$APPPID" ] && echo "$id $(xdotool getwindowname $id)"
+  [ "$(xdotool getwindowpid $id 2>/dev/null)" = "$APPPID" ] && \
+    echo "$id $(xdotool getwindowname $id)"
 done
 ```
+
 Never reuse a stale window id across calls, and always use `--onlyvisible`
 (utility/unmapped windows pollute results). Under Xvfb there is no WM:
 `windowactivate` (EWMH) silently fails — use `windowfocus` + a click into the
 widget, and `windowmove` to separate overlapping windows.
 
 ### 6. Prefer D-Bus actions over pixel clicks
+
 GTK window actions (`win.*`) are exposed per window at
 `<app-path>/window/<n>` via `org.gtk.Actions`. Find the right window path by
 describing actions, not by assuming numbering:
+
 ```bash
 gdbus call --address "$BUS" --dest <app-id> --object-path <app-path>/window/2 \
   --method org.gtk.Actions.DescribeAll   # grep for the action you need
 gdbus call --address "$BUS" --dest <app-id> --object-path <window-path> \
   --method org.gtk.Actions.Activate "checkbox-list" "@av []" "{}"
 ```
+
 Fall back to `xdotool` clicks only for things with no action (text caret
 placement, link pills). Measure click points from your own screenshots.
 
 ### 7. Input safety
+
 - If you must send keys: first assert focus — `xdotool getactivewindow` +
   `getwindowname` + `getwindowpid` must be your test pid. On Xvfb this is safe
   anyway because the display is yours alone.
@@ -111,6 +127,7 @@ placement, link pills). Measure click points from your own screenshots.
   Read the relevant signal handlers before scripting clicks.
 
 ### 8. Fake the outside world instead of touching the user's apps
+
 - **Links/openers:** create `fakebrowser.desktop` (`Exec=/tmp/fakebrowser.sh %u`,
   script appends `"$@"` to a log) in the sandbox `applications/` dir and run
   `xdg-mime default fakebrowser.desktop x-scheme-handler/http ...` with the
@@ -123,6 +140,7 @@ placement, link pills). Measure click points from your own screenshots.
   autostart entries — even read-only, an app may rewrite them on exit.
 
 ### 9. Screenshots
+
 `scrot`/`import`/`ffmpeg` may be absent; `xwd -id <win>` works per-window
 (root captures can fail with BadColor/QueryColors on some displays). Decode
 XWD with PIL — header ints are big-endian: width=#4, height=#5,
@@ -131,6 +149,7 @@ decode as raw `BGRX` with the given bytes-per-line. View the PNGs and use them
 as ground truth for window contents and click coordinates.
 
 ### 10. Process management / user aborts
+
 - Long silent `bash` calls look hung and users abort them. Write progress to a
   log file, keep sleeps short, and poll artifacts (screenshots, logs) from
   short calls. `background_process monitor` got stopped immediately for GUI
@@ -144,15 +163,18 @@ as ground truth for window contents and click coordinates.
   remove `/tmp` staging when done.
 
 ### 11. Verify the real environment afterwards
+
 ```bash
 pgrep -a -f <app>                 # user's instance still running, untouched
 gsettings get <app-id> <changed-key>   # value unchanged from before tests
 stat <user-data-file>             # mtime/content unchanged by your tests
 ```
+
 Report honestly what was not tested live (e.g. Wayland-only paths, real
 browser opening) and substitute the closest safe verification.
 
 ## Coverage checklist (per app, adapt to its README)
+
 - Happy path of the changed feature, end-to-end in the real UI.
 - Empty/invalid/missing input; corrupt data file; missing device/file.
 - Cancel/close mid-operation; quit and restart (persistence of saved state).
@@ -160,6 +182,7 @@ browser opening) and substitute the closest safe verification.
 - Note the environment: distro, desktop, X11/Wayland (or Xvfb) used.
 
 ## sticky-notes annex (example values)
+
 - Checks: `yarn --cwd app run typecheck`, `meson test -C app/_build` (desktop/
   schema/appstream/typecheck), `npm --prefix apps/sticky-notes test` (extension).
 - Data-file fixture: `{v:1, settings:{}, notes:[{v:1, uuid, content, title,

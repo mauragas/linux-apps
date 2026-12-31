@@ -48,7 +48,7 @@ const AUTOSTART_FLAG = "-i";
 // while this window stays independent and non-modal so notes remain
 // usable underneath (see show_preferences_window). The deprecated
 // class still works on every supported runtime (libadwaita 1.5-1.7).
-let preferences_window: Adw.PreferencesWindow | null = null;
+let preferences_window: Adw.PreferencesWindow | null = null; // NOSONAR(S1874) intentional, see rationale above
 
 /** Path of the per-user XDG autostart entry that enables start on boot. */
 export function autostart_path() {
@@ -975,7 +975,7 @@ export function show_preferences_window(application: Application) {
   data_group.add(data_row);
   page.add(data_group);
 
-  prefs.add(page);
+  prefs.add(page); // NOSONAR(S1874) intentional, see rationale above
 
   // -- Colors -------------------------------------------------------------
 
@@ -1135,6 +1135,6 @@ export function show_preferences_window(application: Application) {
   cleanups.push(() => style_manager.disconnect(dark_changed_id));
 
   colors_page.add(colors_group);
-  prefs.add(colors_page);
+  prefs.add(colors_page); // NOSONAR(S1874) intentional, see rationale above
   prefs.present();
 }

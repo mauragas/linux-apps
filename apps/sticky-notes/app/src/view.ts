@@ -35,9 +35,11 @@ function ensure_note_font_provider() {
   apply();
 }
 
-// Live views registered for link-colour updates (see register_tags).
-const link_views = new Set<WeakRef<AbstractStickyNote>>();
+// Live views registered for process-wide updates (link colours and
+// the note-title setting; see register_tags).
+const live_views = new Set<WeakRef<AbstractStickyNote>>();
 let link_handler_registered = false;
+let title_handler_registered = false;
 
 // Checkbox-list lines are plain Markdown task-list text in the note
 // content (`- [ ] milk` / `- [x] milk`), recognised by these patterns:
@@ -52,6 +54,11 @@ const LIST_MARKER_RE = /^(\s*)(?:[-*+] |\d+\. )(.*)$/;
 // item text. Applied as a paragraph indent tag (see register_tags);
 // the window subtracts it again when positioning the icon.
 export const CHECKBOX_INDENT_PX = 26;
+
+// Relative size of the first line ("title", see title_tag below).
+// A scale factor, not an absolute size, so the title stays
+// proportional to the user's custom `font` setting.
+const TITLE_SCALE = 1.2;
 
 interface CheckboxLine {
   indent: string;
@@ -201,6 +208,11 @@ class AbstractStickyNote extends Gtk.TextView {
   // Paragraph indent giving the line room for the overlay toggle icon
   // (see CHECKBOX_INDENT_PX); derived like the other checkbox tags.
   checkbox_indent_tag = Gtk.TextTag.new("checkbox-indent");
+  // Derived like the checkbox tags: larger bold applied to the first
+  // line when the `show-note-title` setting is on (see
+  // update_title_tag); never persisted (see get_tags). Unrelated to
+  // Note.title, the 20-char window-title derivation in util.ts.
+  title_tag = Gtk.TextTag.new("title");
 
   actions = [
     ["bold", this.bold_tag],
@@ -226,6 +238,7 @@ class AbstractStickyNote extends Gtk.TextView {
     this.buffer.text = note.content;
     this.init_tags(note.tags);
     this.update_checkbox_checked_tags();
+    this.update_title_tag();
 
     this.update_link_tag_color();
     this.init_listeners();
@@ -333,6 +346,8 @@ class AbstractStickyNote extends Gtk.TextView {
     this.checkbox_prefix_tag.size = 1; // 1/1024 pt: effectively zero width
     // GtkTextTag.indent is in pixels (not Pango units).
     this.checkbox_indent_tag.indent = CHECKBOX_INDENT_PX;
+    this.title_tag.weight = Pango.Weight.BOLD;
+    this.title_tag.scale = TITLE_SCALE;
 
     this.link_tag.underline = Pango.Underline.SINGLE;
 
@@ -340,20 +355,33 @@ class AbstractStickyNote extends Gtk.TextView {
     // (registered lazily, once) walks WeakRefs to live views and prunes
     // dead ones, instead of the style-manager singleton holding a strong
     // closure reference to every view ever created.
-    link_views.add(new WeakRef<AbstractStickyNote>(this));
+    live_views.add(new WeakRef<AbstractStickyNote>(this));
     if (
       !link_handler_registered
       && this.style_manager.system_supports_color_schemes
     ) {
       link_handler_registered = true;
       this.style_manager.connect("notify::dark", () => {
-        for (const ref of link_views) {
+        for (const ref of live_views) {
           const view = ref.deref();
           if (!view) {
-            link_views.delete(ref);
+            live_views.delete(ref);
             continue;
           }
           view.update_link_tag_color();
+        }
+      });
+    }
+    if (!title_handler_registered) {
+      title_handler_registered = true;
+      settings.connect("changed::show-note-title", () => {
+        for (const ref of live_views) {
+          const view = ref.deref();
+          if (!view) {
+            live_views.delete(ref);
+            continue;
+          }
+          view.update_title_tag();
         }
       });
     }
@@ -364,6 +392,10 @@ class AbstractStickyNote extends Gtk.TextView {
     this.buffer.tag_table.add(this.strikethrough_tag);
     this.buffer.tag_table.add(this.link_tag);
     this.buffer.tag_table.add(this.checkbox_checked_tag);
+    // Before checkbox_prefix_tag, so its zero size wins over the
+    // title scale on a first-line checkbox prefix (the item text
+    // after it still gets the title styling).
+    this.buffer.tag_table.add(this.title_tag);
     this.buffer.tag_table.add(this.checkbox_prefix_tag);
     this.buffer.tag_table.add(this.checkbox_indent_tag);
   }
@@ -395,6 +427,38 @@ class AbstractStickyNote extends Gtk.TextView {
       iter = line_end;
       if (!iter.is_end()) iter.forward_char();
     }
+  }
+
+  // Re-derive the title styling from the first line: the whole first
+  // logical line (including wrapped rows) when the setting is on and
+  // the line has any non-whitespace, otherwise nothing. An untagged
+  // empty/blank first line contributes no extra height, so "no title"
+  // needs no special spacing. Safe to call after any text change:
+  // applying/removing a tag does not emit buffer `changed`.
+  update_title_tag() {
+    const buffer = this.buffer;
+    buffer.remove_tag(
+      this.title_tag,
+      buffer.get_start_iter(),
+      buffer.get_end_iter(),
+    );
+    if (!this.first_line_is_title()) return;
+
+    const line_start = buffer.get_start_iter();
+    const line_end = line_end_iter(line_start);
+    buffer.apply_tag(this.title_tag, line_start, line_end);
+  }
+
+  // Whether the buffer's first line is currently a title: the
+  // `show-note-title` setting is on and the line has any
+  // non-whitespace (see update_title_tag).
+  first_line_is_title() {
+    if (!settings.get_boolean("show-note-title")) return false;
+    const buffer = this.buffer;
+    const line_start = buffer.get_start_iter();
+    const line_end = line_end_iter(line_start);
+    if (line_start.equal(line_end)) return false;
+    return /\S/.test(buffer.get_text(line_start, line_end, false));
   }
 
   init_tags(tags: Note["tags"]) {
@@ -462,9 +526,10 @@ class AbstractStickyNote extends Gtk.TextView {
   get_tags() {
     const tags: Note["tags"] = [];
     // Formatting tags only: the link, checkbox-checked,
-    // checkbox-prefix and checkbox-indent tags are derived from the
-    // text (update_links / update_checkbox_checked_tags /
-    // update_checkbox_prefix_tags) and must not be persisted.
+    // checkbox-prefix, checkbox-indent and title tags are derived
+    // from the text (update_links / update_checkbox_checked_tags /
+    // update_checkbox_prefix_tags / update_title_tag) and must not
+    // be persisted.
     const formatting = new Set(this.actions.map(([name]) => name));
 
     this.buffer.get_tag_table().foreach((tag) => {
@@ -548,7 +613,25 @@ export class ReadonlyStickyNote extends AbstractStickyNote {
       this.clear_tags();
       this.init_tags(note.tags);
       this.update_checkbox_checked_tags();
+      this.update_title_tag();
     }
+  }
+
+  // The "(Empty Note)" placeholder is synthetic text, not the note's
+  // first line: never title-style it (the live-toggle handler calls
+  // update_title_tag on every live view). The base setter runs this
+  // before show_content() swaps in the placeholder, so this guard
+  // must key off the note content, not buffer state.
+  override update_title_tag() {
+    if (this.note && !this.note.content.replace(/\s/g, "")) {
+      this.buffer.remove_tag(
+        this.title_tag,
+        this.buffer.get_start_iter(),
+        this.buffer.get_end_iter(),
+      );
+      return;
+    }
+    super.update_title_tag();
   }
 
   init_listeners() {
@@ -597,6 +680,7 @@ export class WriteableStickyNote extends AbstractStickyNote {
     // Loading suppresses the "changed" handler, so derive the hidden
     // prefixes (and their anchor widgets' scan) explicitly here.
     this.update_checkbox_prefix_tags();
+    this.update_title_tag();
   }
 
   change<T extends keyof Note>(key: T, value: Note[T]) {
@@ -620,6 +704,7 @@ export class WriteableStickyNote extends AbstractStickyNote {
       this.update_links();
       this.update_checkbox_checked_tags();
       this.update_checkbox_prefix_tags();
+      this.update_title_tag();
       const note = this.note;
       if (!note) return;
       if (this.buffer.text === note.content) return;
@@ -763,16 +848,26 @@ export class WriteableStickyNote extends AbstractStickyNote {
   // The lines a toolbar list action applies to: the selected lines
   // expanded to whole lines (a selection ending at column 0 does not
   // touch the following line), or the whole buffer when nothing is
-  // selected.
+  // selected — except that the no-selection path ignores the title
+  // line (see first_line_is_title), so a whole-note conversion never
+  // turns the title into a list item. An explicit selection still
+  // applies to exactly the selected lines, title included.
   private target_lines() {
     const buffer = this.buffer;
     const [has_selection, sel_start, sel_end] =
       buffer.get_selection_bounds();
-    const start = has_selection
+    let start = has_selection
       ? sel_start.copy()
       : buffer.get_start_iter();
     let end = has_selection ? sel_end.copy() : buffer.get_end_iter();
     start.set_line_offset(0);
+    if (!has_selection && this.first_line_is_title()) {
+      const next_line_start = line_end_iter(start);
+      if (!next_line_start.is_end()) next_line_start.forward_char();
+      // A single-line note's title is the whole buffer: starting at
+      // its end leaves an empty target, so the toggles no-op.
+      start = next_line_start;
+    }
     if (
       has_selection && end.get_offset() > start.get_offset() &&
       end.get_line_offset() === 0
@@ -850,9 +945,10 @@ export class WriteableStickyNote extends AbstractStickyNote {
     }
   }
 
-  // Toolbar action: convert the selected lines (whole note when nothing
-  // is selected) to `- [ ] …` items, or strip the prefixes when every
-  // non-empty target line already is a checkbox item. Edits touch only
+  // Toolbar action: convert the selected lines (or the whole note
+  // except the title line when nothing is selected) to `- [ ] …`
+  // items, or strip the prefixes when every non-empty target line
+  // already is a checkbox item. Edits touch only
   // each line's marker, applied bottom-to-top, so formatting/link tags
   // on the item text survive and their offsets shift automatically.
   toggle_checkbox_list() {
@@ -881,9 +977,10 @@ export class WriteableStickyNote extends AbstractStickyNote {
     if (!compare_tags(tags, this.note.tags)) this.change("tags", tags);
   }
 
-  // Toolbar action: convert the selected lines (whole note when nothing
-  // is selected) to a numbered list `1. …`, `2. …`, …, or strip the
-  // numbers when every non-empty target line already is an ordered
+  // Toolbar action: convert the selected lines (or the whole note
+  // except the title line when nothing is selected) to a numbered
+  // list `1. …`, `2. …`, …, or strip the numbers when every
+  // non-empty target line already is an ordered
   // item. Existing bullet/numbered/checkbox markers are replaced (not
   // nested) and numbering then runs sequentially from 1 across the
   // target — blank lines are preserved and do not restart it, matching

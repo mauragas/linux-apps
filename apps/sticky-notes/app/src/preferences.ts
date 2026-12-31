@@ -505,6 +505,18 @@ export function show_preferences_window(application: Application) {
   update_font_row();
   text_group.add(font_row);
 
+  const title_row = new Adw.SwitchRow({
+    title: _("Show Note Title"),
+    subtitle: _("First line in larger bold text"),
+  });
+  settings.bind(
+    "show-note-title",
+    title_row,
+    "active",
+    Gio.SettingsBindFlags.DEFAULT,
+  );
+  text_group.add(title_row);
+
   page.add(text_group);
 
   // -- Note Toolbar ---------------------------------------------------------

@@ -467,6 +467,7 @@ export type SettingsSnapshot = Record<string, SettingsSnapshotValue>;
 
 const SNAPSHOT_BOOL_KEYS = [
   "confirm-delete",
+  "show-note-title",
   "snap-to-notes",
   "show-all-notes",
   "start-on-boot",

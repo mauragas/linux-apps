@@ -33,12 +33,12 @@ export class Application extends Adw.Application {
   // app-quit latch.
   private _quitting = false;
   private _arrange_poll_timer = 0;
-  private _pending_closed_notes = new Map<string, Note>();
+  private readonly _pending_closed_notes = new Map<string, Note>();
   private _all_notes_pending_close = false;
   private _close_batch_timer = 0;
   private _close_batch_count = 0;
 
-  notes_list = Gio.ListStore.new(Note.$gtype) as Gio.ListStore<Note>;
+  readonly notes_list = Gio.ListStore.new(Note.$gtype) as Gio.ListStore<Note>;
 
   open_new_note = false;
   show_all_notes = false;
@@ -103,7 +103,7 @@ export class Application extends Adw.Application {
     for (const [name, short, description] of main_options) {
       this.add_main_option(
         name,
-        short.charCodeAt(0),
+        short.codePointAt(0)!,
         GLib.OptionFlags.NONE,
         GLib.OptionArg.NONE,
         description,
@@ -351,7 +351,21 @@ export class Application extends Adw.Application {
         return;
       }
 
-      Gtk.show_uri(this.get_active_window(), parsed.to_string(), Gdk.CURRENT_TIME);
+      // Gtk.show_uri is deprecated since GTK 4.10; Gtk.UriLauncher
+      // (also since 4.10, so present on every supported runtime) is
+      // the documented replacement.
+      const launcher = new Gtk.UriLauncher({ uri: parsed.to_string() });
+      launcher.launch(
+        this.get_active_window(),
+        null,
+        (_launcher, result) => {
+          try {
+            launcher.launch_finish(result!);
+          } catch (error) {
+            console.error(error);
+          }
+        },
+      );
     });
     this.add_action(open_link);
 
@@ -528,8 +542,7 @@ export class Application extends Adw.Application {
       this.window ??
       this.note_windows[0] ??
       undefined;
-    const dialog = Adw.MessageDialog.new(
-      parent as Gtk.Window,
+    const dialog = Adw.AlertDialog.new(
       _("Arrange Requires the Extension"),
       _(
         "Arranging notes needs the GNOME Shell extension, which moves and resizes windows on your behalf. Install Sticky Notes with ./install.sh to get both the app and the extension.",
@@ -538,12 +551,11 @@ export class Application extends Adw.Application {
     dialog.add_response("ok", _("OK"));
     dialog.set_default_response("ok");
     dialog.set_close_response("ok");
-    dialog.present();
+    dialog.present((parent as Gtk.Window) ?? null);
   }
 
   show_about() {
-    const aboutParams: Partial<Adw.AboutWindow.ConstructorProps> = {
-      transient_for: this.active_window,
+    const aboutParams: Partial<Adw.AboutDialog.ConstructorProps> = {
       application_name: _("Sticky Notes"),
       application_icon: pkg.name,
       developer_name: "Karolis Mauragas",
@@ -560,8 +572,8 @@ export class Application extends Adw.Application {
       issue_url: "https://github.com/mauragas/linux-apps/issues",
     };
 
-    const aboutWindow = new Adw.AboutWindow(aboutParams);
-    aboutWindow.present();
+    const aboutDialog = new Adw.AboutDialog(aboutParams);
+    aboutDialog.present(this.active_window ?? null);
   }
 
   foreach_note(cb: (note: Note, id?: number) => void) {

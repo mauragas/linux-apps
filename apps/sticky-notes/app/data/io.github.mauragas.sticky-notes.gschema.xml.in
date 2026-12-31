@@ -31,6 +31,11 @@
 			<summary>Confirm note deletion</summary>
 			<description>Whether to confirm note deletion</description>
 		</key>
+		<key name="show-note-title" type="b">
+			<default>true</default>
+			<summary>Show note title</summary>
+			<description>Whether to show the first line of a note in larger bold text (in note windows and All Notes previews). A note whose first line is blank has no title</description>
+		</key>
 		<key name="color-scheme" type="i">
 			<default>0</default>
 			<summary>The selected color scheme</summary>

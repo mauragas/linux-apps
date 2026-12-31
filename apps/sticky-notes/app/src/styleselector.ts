@@ -110,9 +110,7 @@ export class StyleSelector extends Gtk.Box {
           this.style = style;
         }
       });
-      if (!group) {
-        group = button;
-      }
+      group ??= button;
 
       (i < 4 ? this.box1 : this.box2).append(button);
     });

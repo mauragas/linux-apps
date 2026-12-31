@@ -52,13 +52,17 @@ linux-apps/
 4. Add Linux integration under `packaging/`:
    - a `<app-name>.desktop` entry (validate with `desktop-file-validate`),
    - an icon (`256×256` / `512×512` PNG or SVG, following the
-     [hicolor icon theme](https://specifications.freedesktop.org/icon-theme-spec/) spec),
-   - packaging where practical: Flatpak manifest, AppImage recipe, `.deb`/`PKGBUILD`, …
+      [hicolor icon theme] spec),
+   - packaging where practical: Flatpak manifest, AppImage recipe,
+      `.deb`/`PKGBUILD`, …
 
 5. Add a row for the app to the table above.
 
 See [`apps/README.md`](apps/README.md) for the conventions in full and
 [`CONTRIBUTING.md`](CONTRIBUTING.md) for general guidelines.
+
+[hicolor icon theme]:
+https://specifications.freedesktop.org/icon-theme-spec/
 
 ## Getting started
 

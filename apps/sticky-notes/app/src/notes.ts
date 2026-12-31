@@ -30,12 +30,15 @@ export class StickyNotes extends Adw.ApplicationWindow {
   // Signal handlers connected per bind, keyed by card, so unbind can
   // disconnect them. ListViews recycle cards: without this every rebind
   // stacked another set of note handlers (and duplicate "deleted" emits).
-  private card_handlers = new Map<StickyNoteCard, [GObject.Object, number][]>();
+  private readonly card_handlers = new Map<
+    StickyNoteCard,
+    [GObject.Object, number][]
+  >();
 
   old_query = "";
 
-  last_model: Gtk.SelectionModel<Note>;
-  sorter: Gtk.Sorter;
+  readonly last_model: Gtk.SelectionModel<Note>;
+  readonly sorter: Gtk.Sorter;
 
   get query() {
     return this._search_entry.text.toLowerCase();
@@ -178,12 +181,10 @@ export class StickyNotes extends Adw.ApplicationWindow {
   set_status() {
     if (this.last_model.get_n_items() > 0) {
       this.set_visible_child(this._notes_box);
+    } else if (this.query) {
+      this.set_visible_child(this._no_results);
     } else {
-      if (this.query) {
-        this.set_visible_child(this._no_results);
-      } else {
-        this.set_visible_child(this._no_notes);
-      }
+      this.set_visible_child(this._no_notes);
     }
   }
 

@@ -26,7 +26,7 @@ function ensure_note_font_provider() {
   );
   const apply = () => {
     try {
-      font_provider!.load_from_data(font_css(settings.get_string("font")), -1);
+      font_provider!.load_from_string(font_css(settings.get_string("font")));
     } catch (error) {
       console.error(error);
     }
@@ -35,9 +35,11 @@ function ensure_note_font_provider() {
   apply();
 }
 
-// Live views registered for link-colour updates (see register_tags).
-const link_views = new Set<WeakRef<AbstractStickyNote>>();
+// Live views registered for process-wide updates (link colours and
+// the note-title setting; see register_tags).
+const live_views = new Set<WeakRef<AbstractStickyNote>>();
 let link_handler_registered = false;
+let title_handler_registered = false;
 
 // Checkbox-list lines are plain Markdown task-list text in the note
 // content (`- [ ] milk` / `- [x] milk`), recognised by these patterns:
@@ -52,6 +54,13 @@ const LIST_MARKER_RE = /^(\s*)(?:[-*+] |\d+\. )(.*)$/;
 // item text. Applied as a paragraph indent tag (see register_tags);
 // the window subtracts it again when positioning the icon.
 export const CHECKBOX_INDENT_PX = 26;
+
+// Relative size of the first line ("title", see title_tag below).
+// A scale factor, not an absolute size, so the title stays
+// proportional to the user's custom `font` setting. Exported for
+// Window.natural_content_size(), which replays the same scale on a
+// plain Pango layout when estimating arranged window sizes.
+export const TITLE_SCALE = 1.2;
 
 interface CheckboxLine {
   indent: string;
@@ -90,6 +99,71 @@ const parse_list_marker_line = (line: string): ListMarkerLine | null => {
     text: match[2],
     markerLength: match[0].length - match[1].length - match[2].length,
   };
+};
+
+// One marker-only edit in the pre-edit buffer (see apply_line_edits):
+// replace the buffer range [start, end) with `replacement`.
+interface LineEdit {
+  start: number;
+  end: number;
+  replacement: string;
+}
+
+// The edit toggle_checkbox_list makes on one non-blank line, or null
+// when the line needs none (already a checkbox item when converting,
+// or — unreachable when stripping, since strip implies every line is
+// one — a non-checkbox line when stripping).
+const checkbox_list_edit = (
+  line: { offset: number; text: string },
+  strip: boolean,
+): LineEdit | null => {
+  const checkbox = parse_checkbox_line(line.text);
+  if (strip) {
+    if (!checkbox) return null;
+    return {
+      start: line.offset + checkbox.indent.length,
+      end: line.offset + checkbox.prefixLength,
+      replacement: "",
+    };
+  }
+  if (checkbox) return null; // keep its checked state
+
+  const marker = parse_list_marker_line(line.text);
+  const indent = marker?.indent ?? /^\s*/.exec(line.text)![0];
+  const from = line.offset + indent.length;
+  return {
+    start: from,
+    end: marker ? from + marker.markerLength : from,
+    replacement: "- [ ] ",
+  };
+};
+
+// The edit toggle_ordered_list makes on one non-blank line (`next_number`
+// is the 1-based number this line gets when converting), or null when
+// stripping a line with no marker (unreachable: stripping implies
+// every non-blank line is ordered).
+const ordered_list_edit = (
+  line: { offset: number; text: string },
+  strip: boolean,
+  next_number: number,
+): LineEdit | null => {
+  const indent = /^\s*/.exec(line.text)![0];
+  const from = line.offset + indent.length;
+  if (strip) {
+    const marker = parse_list_marker_line(line.text);
+    if (!marker) return null;
+    return { start: from, end: from + marker.markerLength, replacement: "" };
+  }
+
+  const checkbox = parse_checkbox_line(line.text);
+  const marker = parse_list_marker_line(line.text);
+  let end = from;
+  if (checkbox) {
+    end = line.offset + checkbox.prefixLength;
+  } else if (marker) {
+    end = from + marker.markerLength;
+  }
+  return { start: from, end, replacement: `${next_number}. ` };
 };
 
 // End-of-line iter for `iter`'s line. GtkTextIter.forward_to_line_end()
@@ -136,6 +210,11 @@ class AbstractStickyNote extends Gtk.TextView {
   // Paragraph indent giving the line room for the overlay toggle icon
   // (see CHECKBOX_INDENT_PX); derived like the other checkbox tags.
   checkbox_indent_tag = Gtk.TextTag.new("checkbox-indent");
+  // Derived like the checkbox tags: larger bold applied to the first
+  // line when the `show-note-title` setting is on (see
+  // update_title_tag); never persisted (see get_tags). Unrelated to
+  // Note.title, the 20-char window-title derivation in util.ts.
+  title_tag = Gtk.TextTag.new("title");
 
   actions = [
     ["bold", this.bold_tag],
@@ -161,6 +240,7 @@ class AbstractStickyNote extends Gtk.TextView {
     this.buffer.text = note.content;
     this.init_tags(note.tags);
     this.update_checkbox_checked_tags();
+    this.update_title_tag();
 
     this.update_link_tag_color();
     this.init_listeners();
@@ -233,7 +313,7 @@ class AbstractStickyNote extends Gtk.TextView {
         end.get_offset() !== this.last_link_end
       ) {
         const text = this.buffer.get_text(start, end, false)
-          .replace(/\u200B/g, "");
+          .replaceAll("\u200B", "");
 
         this.emit("link-selected", text);
 
@@ -252,7 +332,10 @@ class AbstractStickyNote extends Gtk.TextView {
     const color_name = this.style_manager.dark
       ? "accent_fg_color"
       : `link_color_${Style[this.note.style]}`;
-    const [found, color] = this.get_style_context().lookup_color(color_name);
+    // GtkStyleContext.lookup_color is deprecated since GTK 4.10 with
+    // no replacement for resolving CSS named colors (it is only
+    // slated for removal in GTK 5), so keep using it on GTK 4.
+    const [found, color] = this.get_style_context().lookup_color(color_name); // NOSONAR(S1874) intentional, see rationale above
     this.link_tag.foreground = found ? color.to_string() : "#0000ff";
   }
 
@@ -265,6 +348,8 @@ class AbstractStickyNote extends Gtk.TextView {
     this.checkbox_prefix_tag.size = 1; // 1/1024 pt: effectively zero width
     // GtkTextTag.indent is in pixels (not Pango units).
     this.checkbox_indent_tag.indent = CHECKBOX_INDENT_PX;
+    this.title_tag.weight = Pango.Weight.BOLD;
+    this.title_tag.scale = TITLE_SCALE;
 
     this.link_tag.underline = Pango.Underline.SINGLE;
 
@@ -272,20 +357,33 @@ class AbstractStickyNote extends Gtk.TextView {
     // (registered lazily, once) walks WeakRefs to live views and prunes
     // dead ones, instead of the style-manager singleton holding a strong
     // closure reference to every view ever created.
-    link_views.add(new WeakRef<AbstractStickyNote>(this));
+    live_views.add(new WeakRef<AbstractStickyNote>(this));
     if (
       !link_handler_registered
       && this.style_manager.system_supports_color_schemes
     ) {
       link_handler_registered = true;
       this.style_manager.connect("notify::dark", () => {
-        for (const ref of link_views) {
+        for (const ref of live_views) {
           const view = ref.deref();
           if (!view) {
-            link_views.delete(ref);
+            live_views.delete(ref);
             continue;
           }
           view.update_link_tag_color();
+        }
+      });
+    }
+    if (!title_handler_registered) {
+      title_handler_registered = true;
+      settings.connect("changed::show-note-title", () => {
+        for (const ref of live_views) {
+          const view = ref.deref();
+          if (!view) {
+            live_views.delete(ref);
+            continue;
+          }
+          view.update_title_tag();
         }
       });
     }
@@ -296,6 +394,10 @@ class AbstractStickyNote extends Gtk.TextView {
     this.buffer.tag_table.add(this.strikethrough_tag);
     this.buffer.tag_table.add(this.link_tag);
     this.buffer.tag_table.add(this.checkbox_checked_tag);
+    // Before checkbox_prefix_tag, so its zero size wins over the
+    // title scale on a first-line checkbox prefix (the item text
+    // after it still gets the title styling).
+    this.buffer.tag_table.add(this.title_tag);
     this.buffer.tag_table.add(this.checkbox_prefix_tag);
     this.buffer.tag_table.add(this.checkbox_indent_tag);
   }
@@ -327,6 +429,38 @@ class AbstractStickyNote extends Gtk.TextView {
       iter = line_end;
       if (!iter.is_end()) iter.forward_char();
     }
+  }
+
+  // Re-derive the title styling from the first line: the whole first
+  // logical line (including wrapped rows) when the setting is on and
+  // the line has any non-whitespace, otherwise nothing. An untagged
+  // empty/blank first line contributes no extra height, so "no title"
+  // needs no special spacing. Safe to call after any text change:
+  // applying/removing a tag does not emit buffer `changed`.
+  update_title_tag() {
+    const buffer = this.buffer;
+    buffer.remove_tag(
+      this.title_tag,
+      buffer.get_start_iter(),
+      buffer.get_end_iter(),
+    );
+    if (!this.first_line_is_title()) return;
+
+    const line_start = buffer.get_start_iter();
+    const line_end = line_end_iter(line_start);
+    buffer.apply_tag(this.title_tag, line_start, line_end);
+  }
+
+  // Whether the buffer's first line is currently a title: the
+  // `show-note-title` setting is on and the line has any
+  // non-whitespace (see update_title_tag).
+  first_line_is_title() {
+    if (!settings.get_boolean("show-note-title")) return false;
+    const buffer = this.buffer;
+    const line_start = buffer.get_start_iter();
+    const line_end = line_end_iter(line_start);
+    if (line_start.equal(line_end)) return false;
+    return /\S/.test(buffer.get_text(line_start, line_end, false));
   }
 
   init_tags(tags: Note["tags"]) {
@@ -394,9 +528,10 @@ class AbstractStickyNote extends Gtk.TextView {
   get_tags() {
     const tags: Note["tags"] = [];
     // Formatting tags only: the link, checkbox-checked,
-    // checkbox-prefix and checkbox-indent tags are derived from the
-    // text (update_links / update_checkbox_checked_tags /
-    // update_checkbox_prefix_tags) and must not be persisted.
+    // checkbox-prefix, checkbox-indent and title tags are derived
+    // from the text (update_links / update_checkbox_checked_tags /
+    // update_checkbox_prefix_tags / update_title_tag) and must not
+    // be persisted.
     const formatting = new Set(this.actions.map(([name]) => name));
 
     this.buffer.get_tag_table().foreach((tag) => {
@@ -480,7 +615,25 @@ export class ReadonlyStickyNote extends AbstractStickyNote {
       this.clear_tags();
       this.init_tags(note.tags);
       this.update_checkbox_checked_tags();
+      this.update_title_tag();
     }
+  }
+
+  // The "(Empty Note)" placeholder is synthetic text, not the note's
+  // first line: never title-style it (the live-toggle handler calls
+  // update_title_tag on every live view). The base setter runs this
+  // before show_content() swaps in the placeholder, so this guard
+  // must key off the note content, not buffer state.
+  override update_title_tag() {
+    if (this.note && !this.note.content.replace(/\s/g, "")) {
+      this.buffer.remove_tag(
+        this.title_tag,
+        this.buffer.get_start_iter(),
+        this.buffer.get_end_iter(),
+      );
+      return;
+    }
+    super.update_title_tag();
   }
 
   init_listeners() {
@@ -489,14 +642,16 @@ export class ReadonlyStickyNote extends AbstractStickyNote {
     const note = this.note;
     if (!note) return;
 
-    this.listeners.push([note, note.connect("notify::content", () => {
-      this.show_content();
-    })]);
-
-    // Tag-only edits go through change(), which bumps `modified`.
-    this.listeners.push([note, note.connect("notify::modified", () => {
-      this.show_content();
-    })]);
+    // Tag-only edits go through change(), which bumps `modified` (the
+    // second handler), so both notifications refresh the preview.
+    this.listeners.push(
+      [note, note.connect("notify::content", () => {
+        this.show_content();
+      })],
+      [note, note.connect("notify::modified", () => {
+        this.show_content();
+      })],
+    );
 
     // The base setter loads the full content; cards show a clipped preview.
     this.show_content();
@@ -527,6 +682,7 @@ export class WriteableStickyNote extends AbstractStickyNote {
     // Loading suppresses the "changed" handler, so derive the hidden
     // prefixes (and their anchor widgets' scan) explicitly here.
     this.update_checkbox_prefix_tags();
+    this.update_title_tag();
   }
 
   change<T extends keyof Note>(key: T, value: Note[T]) {
@@ -550,6 +706,7 @@ export class WriteableStickyNote extends AbstractStickyNote {
       this.update_links();
       this.update_checkbox_checked_tags();
       this.update_checkbox_prefix_tags();
+      this.update_title_tag();
       const note = this.note;
       if (!note) return;
       if (this.buffer.text === note.content) return;
@@ -693,16 +850,26 @@ export class WriteableStickyNote extends AbstractStickyNote {
   // The lines a toolbar list action applies to: the selected lines
   // expanded to whole lines (a selection ending at column 0 does not
   // touch the following line), or the whole buffer when nothing is
-  // selected.
+  // selected — except that the no-selection path ignores the title
+  // line (see first_line_is_title), so a whole-note conversion never
+  // turns the title into a list item. An explicit selection still
+  // applies to exactly the selected lines, title included.
   private target_lines() {
     const buffer = this.buffer;
     const [has_selection, sel_start, sel_end] =
       buffer.get_selection_bounds();
-    const start = has_selection
+    let start = has_selection
       ? sel_start.copy()
       : buffer.get_start_iter();
     let end = has_selection ? sel_end.copy() : buffer.get_end_iter();
     start.set_line_offset(0);
+    if (!has_selection && this.first_line_is_title()) {
+      const next_line_start = line_end_iter(start);
+      if (!next_line_start.is_end()) next_line_start.forward_char();
+      // A single-line note's title is the whole buffer: starting at
+      // its end leaves an empty target, so the toggles no-op.
+      start = next_line_start;
+    }
     if (
       has_selection && end.get_offset() > start.get_offset() &&
       end.get_line_offset() === 0
@@ -780,9 +947,10 @@ export class WriteableStickyNote extends AbstractStickyNote {
     }
   }
 
-  // Toolbar action: convert the selected lines (whole note when nothing
-  // is selected) to `- [ ] …` items, or strip the prefixes when every
-  // non-empty target line already is a checkbox item. Edits touch only
+  // Toolbar action: convert the selected lines (or the whole note
+  // except the title line when nothing is selected) to `- [ ] …`
+  // items, or strip the prefixes when every non-empty target line
+  // already is a checkbox item. Edits touch only
   // each line's marker, applied bottom-to-top, so formatting/link tags
   // on the item text survive and their offsets shift automatically.
   toggle_checkbox_list() {
@@ -796,30 +964,11 @@ export class WriteableStickyNote extends AbstractStickyNote {
       parse_checkbox_line(line.text) !== null
     );
 
-    const edits: { start: number; end: number; replacement: string }[] = [];
+    const edits: LineEdit[] = [];
     for (const line of lines) {
       if (/^\s*$/.test(line.text)) continue;
-      const checkbox = parse_checkbox_line(line.text);
-      if (strip) {
-        if (!checkbox) continue; // unreachable: strip implies all checkbox
-        edits.push({
-          start: line.offset + checkbox.indent.length,
-          end: line.offset + checkbox.prefixLength,
-          replacement: "",
-        });
-      } else if (checkbox) {
-        continue; // already an item: keep its checked state
-      } else {
-        const marker = parse_list_marker_line(line.text);
-        const indent = marker?.indent ??
-          (line.text.match(/^\s*/)![0]);
-        const from = line.offset + indent.length;
-        edits.push({
-          start: from,
-          end: marker ? from + marker.markerLength : from,
-          replacement: "- [ ] ",
-        });
-      }
+      const edit = checkbox_list_edit(line, strip);
+      if (edit) edits.push(edit);
     }
     if (edits.length === 0) return;
 
@@ -830,9 +979,10 @@ export class WriteableStickyNote extends AbstractStickyNote {
     if (!compare_tags(tags, this.note.tags)) this.change("tags", tags);
   }
 
-  // Toolbar action: convert the selected lines (whole note when nothing
-  // is selected) to a numbered list `1. …`, `2. …`, …, or strip the
-  // numbers when every non-empty target line already is an ordered
+  // Toolbar action: convert the selected lines (or the whole note
+  // except the title line when nothing is selected) to a numbered
+  // list `1. …`, `2. …`, …, or strip the numbers when every
+  // non-empty target line already is an ordered
   // item. Existing bullet/numbered/checkbox markers are replaced (not
   // nested) and numbering then runs sequentially from 1 across the
   // target — blank lines are preserved and do not restart it, matching
@@ -848,34 +998,13 @@ export class WriteableStickyNote extends AbstractStickyNote {
     if (non_blank.length === 0) return;
     const strip = non_blank.every((line) => is_ordered(line.text));
 
-    const edits: { start: number; end: number; replacement: string }[] = [];
+    const edits: LineEdit[] = [];
     let next_number = 0;
     for (const line of lines) {
       if (/^\s*$/.test(line.text)) continue;
-      const indent = line.text.match(/^\s*/)![0];
-      const from = line.offset + indent.length;
-      if (strip) {
-        const marker = parse_list_marker_line(line.text);
-        if (!marker) continue; // unreachable: strip implies all ordered
-        edits.push({
-          start: from,
-          end: from + marker.markerLength,
-          replacement: "",
-        });
-        continue;
-      }
-      next_number += 1;
-      const checkbox = parse_checkbox_line(line.text);
-      const marker = parse_list_marker_line(line.text);
-      edits.push({
-        start: from,
-        end: checkbox
-          ? line.offset + checkbox.prefixLength
-          : marker
-          ? from + marker.markerLength
-          : from,
-        replacement: `${next_number}. `,
-      });
+      if (!strip) next_number += 1;
+      const edit = ordered_list_edit(line, strip, next_number);
+      if (edit) edits.push(edit);
     }
     if (edits.length === 0) return;
 

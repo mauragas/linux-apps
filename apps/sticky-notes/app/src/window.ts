@@ -25,6 +25,32 @@ interface WindowSignals extends Adw.ApplicationWindow.SignalSignatures {
   "deleted": (uuid: string) => void;
 }
 
+// Process-wide provider stripping the toggle chrome from the overlay
+// checkbox buttons (class sticky-checkbox-toggle). Display-level,
+// like the font/style-color providers: a provider on _overlay/_text
+// does not reliably cascade to overlay children, and the previous
+// per-button style-context provider used a deprecated API. The
+// class-scoped selector only ever matches these buttons.
+let checkbox_css_provider: Gtk.CssProvider | null = null;
+function ensure_checkbox_css_provider() {
+  if (checkbox_css_provider) return;
+  const display = Gdk.Display.get_default();
+  if (!display) return;
+
+  checkbox_css_provider = new Gtk.CssProvider();
+  checkbox_css_provider.load_from_string(
+    "button.sticky-checkbox-toggle, " +
+    "button.sticky-checkbox-toggle:checked, " +
+    "button.sticky-checkbox-toggle:hover, " +
+    "button.sticky-checkbox-toggle:active { background: none; box-shadow: none; border: none; padding: 0; min-width: 0; min-height: 0; }",
+  );
+  Gtk.StyleContext.add_provider_for_display(
+    display,
+    checkbox_css_provider,
+    Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+  );
+}
+
 export class Window extends Adw.ApplicationWindow {
   declare connect: GObject.SignalMethods<this, WindowSignals>["connect"];
   declare emit: GObject.SignalMethods<this, WindowSignals>["emit"];
@@ -60,8 +86,6 @@ export class Window extends Adw.ApplicationWindow {
 
   // Pending idle reposition (see position_checkbox_widgets).
   checkbox_position_idle = 0;
-
-  checkbox_css: Gtk.CssProvider | null = null;
 
   checkbox_frame_clock: Gdk.FrameClock | null = null;
 
@@ -112,13 +136,13 @@ export class Window extends Adw.ApplicationWindow {
       }
       if (this.deleted) return;
 
-      if (this.view.note && this.view.note.content.trim().length === 0) {
+      if (this.view.note?.content.trim().length === 0) {
         (this.application as Application).delete_note(this.note.uuid);
         return;
       }
 
-      const width = this.get_allocated_width();
-      const height = this.get_allocated_height();
+      const width = this.get_width();
+      const height = this.get_height();
 
       if (width !== note.width) {
         this.note.width = width;
@@ -157,19 +181,12 @@ export class Window extends Adw.ApplicationWindow {
     // live in the window's GtkOverlay over the displayed _text widget
     // (the view only lends it the buffer), rebuilt whenever the text
     // changes and repositioned on scroll/resize.
-    // Applied to each button's own style context in
-    // rebuild_checkbox_widgets: a provider on _overlay (or _text)
-    // does not reliably cascade to overlay children, and without it
-    // the buttons keep Adwaita's default ~34px height/chrome — taller
-    // than a text line, with the icon centred between lines.
-    this.checkbox_css = new Gtk.CssProvider();
-    this.checkbox_css.load_from_data(
-      "button.sticky-checkbox-toggle, " +
-      "button.sticky-checkbox-toggle:checked, " +
-      "button.sticky-checkbox-toggle:hover, " +
-      "button.sticky-checkbox-toggle:active { background: none; box-shadow: none; border: none; padding: 0; min-width: 0; min-height: 0; }",
-      -1,
-    );
+    // ensure_checkbox_css_provider (module scope): a provider on
+    // _overlay (or _text) does not reliably cascade to overlay
+    // children, and without the strip the buttons keep Adwaita's
+    // default ~34px height/chrome — taller than a text line, with
+    // the icon centred between lines.
+    ensure_checkbox_css_provider();
     this.refresh_checkbox_widgets();
     this.view.buffer.connect("changed", () =>
       this.refresh_checkbox_widgets()
@@ -261,11 +278,11 @@ export class Window extends Adw.ApplicationWindow {
     // Allocations are 0 before first realization; clamp at 0 then.
     const chrome_width = Math.max(
       0,
-      this.get_allocated_width() - this._text.get_allocated_width(),
+      this.get_width() - this._text.get_width(),
     );
     const chrome_height = Math.max(
       0,
-      this.get_allocated_height() - this._text.get_allocated_height(),
+      this.get_height() - this._text.get_height(),
     );
 
     // The compositor enforces this window's minimum size (largely the
@@ -326,7 +343,7 @@ export class Window extends Adw.ApplicationWindow {
           this._text,
           this._text.bottom_margin,
           60 +
-            (selected ? this._action_revealer.get_allocated_height() : 0),
+            (selected ? this._action_revealer.get_height() : 0),
           this._action_revealer.transition_duration,
           target,
         );
@@ -377,12 +394,6 @@ export class Window extends Adw.ApplicationWindow {
     for (const line of this.view.checkbox_lines()) {
       const button = new Gtk.ToggleButton();
       button.add_css_class("sticky-checkbox-toggle");
-      if (this.checkbox_css) {
-        button.get_style_context().add_provider(
-          this.checkbox_css,
-          Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
-        );
-      }
       button.halign = Gtk.Align.START;
       button.valign = Gtk.Align.START;
       button.focusable = false;
@@ -460,8 +471,8 @@ export class Window extends Adw.ApplicationWindow {
     const buffer = this.view?.buffer;
     if (!buffer) return;
 
-    const view_width = this._scrolled.get_allocated_width();
-    const view_height = this._scrolled.get_allocated_height();
+    const view_width = this._scrolled.get_width();
+    const view_height = this._scrolled.get_height();
 
     this.checkbox_widgets.forEach((button, i) => {
       const iter = buffer.get_iter_at_offset(this.checkbox_anchors[i]);

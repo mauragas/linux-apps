@@ -26,7 +26,7 @@ function ensure_note_font_provider() {
   );
   const apply = () => {
     try {
-      font_provider!.load_from_data(font_css(settings.get_string("font")), -1);
+      font_provider!.load_from_string(font_css(settings.get_string("font")));
     } catch (error) {
       console.error(error);
     }
@@ -90,6 +90,71 @@ const parse_list_marker_line = (line: string): ListMarkerLine | null => {
     text: match[2],
     markerLength: match[0].length - match[1].length - match[2].length,
   };
+};
+
+// One marker-only edit in the pre-edit buffer (see apply_line_edits):
+// replace the buffer range [start, end) with `replacement`.
+interface LineEdit {
+  start: number;
+  end: number;
+  replacement: string;
+}
+
+// The edit toggle_checkbox_list makes on one non-blank line, or null
+// when the line needs none (already a checkbox item when converting,
+// or — unreachable when stripping, since strip implies every line is
+// one — a non-checkbox line when stripping).
+const checkbox_list_edit = (
+  line: { offset: number; text: string },
+  strip: boolean,
+): LineEdit | null => {
+  const checkbox = parse_checkbox_line(line.text);
+  if (strip) {
+    if (!checkbox) return null;
+    return {
+      start: line.offset + checkbox.indent.length,
+      end: line.offset + checkbox.prefixLength,
+      replacement: "",
+    };
+  }
+  if (checkbox) return null; // keep its checked state
+
+  const marker = parse_list_marker_line(line.text);
+  const indent = marker?.indent ?? /^\s*/.exec(line.text)![0];
+  const from = line.offset + indent.length;
+  return {
+    start: from,
+    end: marker ? from + marker.markerLength : from,
+    replacement: "- [ ] ",
+  };
+};
+
+// The edit toggle_ordered_list makes on one non-blank line (`next_number`
+// is the 1-based number this line gets when converting), or null when
+// stripping a line with no marker (unreachable: stripping implies
+// every non-blank line is ordered).
+const ordered_list_edit = (
+  line: { offset: number; text: string },
+  strip: boolean,
+  next_number: number,
+): LineEdit | null => {
+  const indent = /^\s*/.exec(line.text)![0];
+  const from = line.offset + indent.length;
+  if (strip) {
+    const marker = parse_list_marker_line(line.text);
+    if (!marker) return null;
+    return { start: from, end: from + marker.markerLength, replacement: "" };
+  }
+
+  const checkbox = parse_checkbox_line(line.text);
+  const marker = parse_list_marker_line(line.text);
+  let end = from;
+  if (checkbox) {
+    end = line.offset + checkbox.prefixLength;
+  } else if (marker) {
+    end = from + marker.markerLength;
+  }
+  return { start: from, end, replacement: `${next_number}. ` };
 };
 
 // End-of-line iter for `iter`'s line. GtkTextIter.forward_to_line_end()
@@ -233,7 +298,7 @@ class AbstractStickyNote extends Gtk.TextView {
         end.get_offset() !== this.last_link_end
       ) {
         const text = this.buffer.get_text(start, end, false)
-          .replace(/\u200B/g, "");
+          .replaceAll("\u200B", "");
 
         this.emit("link-selected", text);
 
@@ -252,6 +317,9 @@ class AbstractStickyNote extends Gtk.TextView {
     const color_name = this.style_manager.dark
       ? "accent_fg_color"
       : `link_color_${Style[this.note.style]}`;
+    // GtkStyleContext.lookup_color is deprecated since GTK 4.10 with
+    // no replacement for resolving CSS named colors (it is only
+    // slated for removal in GTK 5), so keep using it on GTK 4.
     const [found, color] = this.get_style_context().lookup_color(color_name);
     this.link_tag.foreground = found ? color.to_string() : "#0000ff";
   }
@@ -489,14 +557,16 @@ export class ReadonlyStickyNote extends AbstractStickyNote {
     const note = this.note;
     if (!note) return;
 
-    this.listeners.push([note, note.connect("notify::content", () => {
-      this.show_content();
-    })]);
-
-    // Tag-only edits go through change(), which bumps `modified`.
-    this.listeners.push([note, note.connect("notify::modified", () => {
-      this.show_content();
-    })]);
+    // Tag-only edits go through change(), which bumps `modified` (the
+    // second handler), so both notifications refresh the preview.
+    this.listeners.push(
+      [note, note.connect("notify::content", () => {
+        this.show_content();
+      })],
+      [note, note.connect("notify::modified", () => {
+        this.show_content();
+      })],
+    );
 
     // The base setter loads the full content; cards show a clipped preview.
     this.show_content();
@@ -796,30 +866,11 @@ export class WriteableStickyNote extends AbstractStickyNote {
       parse_checkbox_line(line.text) !== null
     );
 
-    const edits: { start: number; end: number; replacement: string }[] = [];
+    const edits: LineEdit[] = [];
     for (const line of lines) {
       if (/^\s*$/.test(line.text)) continue;
-      const checkbox = parse_checkbox_line(line.text);
-      if (strip) {
-        if (!checkbox) continue; // unreachable: strip implies all checkbox
-        edits.push({
-          start: line.offset + checkbox.indent.length,
-          end: line.offset + checkbox.prefixLength,
-          replacement: "",
-        });
-      } else if (checkbox) {
-        continue; // already an item: keep its checked state
-      } else {
-        const marker = parse_list_marker_line(line.text);
-        const indent = marker?.indent ??
-          (line.text.match(/^\s*/)![0]);
-        const from = line.offset + indent.length;
-        edits.push({
-          start: from,
-          end: marker ? from + marker.markerLength : from,
-          replacement: "- [ ] ",
-        });
-      }
+      const edit = checkbox_list_edit(line, strip);
+      if (edit) edits.push(edit);
     }
     if (edits.length === 0) return;
 
@@ -848,34 +899,13 @@ export class WriteableStickyNote extends AbstractStickyNote {
     if (non_blank.length === 0) return;
     const strip = non_blank.every((line) => is_ordered(line.text));
 
-    const edits: { start: number; end: number; replacement: string }[] = [];
+    const edits: LineEdit[] = [];
     let next_number = 0;
     for (const line of lines) {
       if (/^\s*$/.test(line.text)) continue;
-      const indent = line.text.match(/^\s*/)![0];
-      const from = line.offset + indent.length;
-      if (strip) {
-        const marker = parse_list_marker_line(line.text);
-        if (!marker) continue; // unreachable: strip implies all ordered
-        edits.push({
-          start: from,
-          end: from + marker.markerLength,
-          replacement: "",
-        });
-        continue;
-      }
-      next_number += 1;
-      const checkbox = parse_checkbox_line(line.text);
-      const marker = parse_list_marker_line(line.text);
-      edits.push({
-        start: from,
-        end: checkbox
-          ? line.offset + checkbox.prefixLength
-          : marker
-          ? from + marker.markerLength
-          : from,
-        replacement: `${next_number}. `,
-      });
+      if (!strip) next_number += 1;
+      const edit = ordered_list_edit(line, strip, next_number);
+      if (edit) edits.push(edit);
     }
     if (edits.length === 0) return;
 

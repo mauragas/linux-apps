@@ -55,7 +55,7 @@ gnome-extensions show sticky-notes
 Options:
 
 | Flag | Effect |
-|---|---|
+| --- | --- |
 | *(none)* | Install **both** app and extension (default) |
 | `--app-only` | Install only the app (no extension) |
 | `--extension-only` | Install only the extension (no app build) |

@@ -10,7 +10,7 @@ Desktop.ini
 *.swp
 *.swo
 *~
-.kilo/
+.kilo/plans
 
 # --- Secrets & local config --------------------------------------------
 .env

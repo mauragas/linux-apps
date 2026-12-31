@@ -356,22 +356,29 @@ function file_stamp(file: Gio.File): string | null {
   }
 }
 
+/** Valid notes from the data file's `notes` section; null when the
+ *  section is present but not an array (not a data file shape). */
+function collect_data_file_notes(value: unknown): INote[] | null {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) return null;
+
+  const notes: INote[] = [];
+  for (const entry of value) {
+    if (isValidNote(entry)) {
+      notes.push(entry);
+    } else {
+      console.error("Skipping invalid note entry in data file");
+    }
+  }
+  return notes;
+}
+
 /** Validate the shared-file wrapper; null means "not a data file shape". */
 function normalize_data_file(data: unknown): DataFileData | null {
   if (!isPlainObject(data) || data.v !== 1) return null;
 
-  let notes: INote[] = [];
-  if (data.notes !== undefined) {
-    if (!Array.isArray(data.notes)) return null;
-    notes = [];
-    for (const entry of data.notes) {
-      if (isValidNote(entry)) {
-        notes.push(entry);
-      } else {
-        console.error("Skipping invalid note entry in data file");
-      }
-    }
-  }
+  const notes = collect_data_file_notes(data.notes);
+  if (!notes) return null;
 
   let fileSettings: Record<string, unknown> = {};
   if (data.settings !== undefined) {

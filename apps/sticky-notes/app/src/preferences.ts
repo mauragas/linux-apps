@@ -42,6 +42,12 @@ const DESKTOP_ID = `${APP_ID}.desktop`;
 // open instead of also popping up an empty All Notes window.
 const AUTOSTART_FLAG = "-i";
 
+// Deliberately Adw.PreferencesWindow, not the Adw.PreferencesDialog
+// that replaces it since libadwaita 1.6: a dialog must be presented
+// inside a parent window (making that note unusable while open),
+// while this window stays independent and non-modal so notes remain
+// usable underneath (see show_preferences_window). The deprecated
+// class still works on every supported runtime (libadwaita 1.5-1.7).
 let preferences_window: Adw.PreferencesWindow | null = null;
 
 /** Path of the per-user XDG autostart entry that enables start on boot. */
@@ -80,7 +86,7 @@ export function is_start_on_boot_enabled() {
   }
   try {
     const value = keyfile.get_string(entry, "X-GNOME-Autostart-enabled");
-    if (value && value.toLowerCase() === "false") return false;
+    if (value?.toLowerCase() === "false") return false;
   } catch {
     // No X-GNOME-Autostart-enabled key: autostart defaults to enabled.
   }
@@ -338,7 +344,7 @@ export function show_preferences_window(application: Application) {
     model: Gtk.StringList.new(
       styles.map((_style, i) => `${_("Style")} ${i + 1}`),
     ),
-    selected: style_index >= 0 ? style_index : 0,
+    selected: Math.max(0, style_index),
   });
   let style_updating = false;
   style_row.connect("notify::selected", () => {
@@ -480,7 +486,7 @@ export function show_preferences_window(application: Application) {
     } catch {
       font = "";
     }
-    font_row.subtitle = font ? font : _("System Default");
+    font_row.subtitle = font || _("System Default");
     font_reset.visible = !!font;
     font_updating = true;
     font_button.font_desc = current_font_desc();
@@ -775,7 +781,7 @@ export function show_preferences_window(application: Application) {
     destructive: boolean,
     on_confirm: () => void,
   ) => {
-    const dialog = Adw.MessageDialog.new(prefs, title, body);
+    const dialog = Adw.AlertDialog.new(title, body);
     dialog.add_response("cancel", _("Cancel"));
     dialog.add_response("confirm", confirm_label);
     if (destructive) {
@@ -786,14 +792,13 @@ export function show_preferences_window(application: Application) {
     dialog.connect("response", (_dialog, response) => {
       if (response === "confirm") on_confirm();
     });
-    dialog.present();
+    dialog.present(prefs);
   };
 
   const restart_application = () => {
     const bin = GLib.find_program_in_path(APP_ID);
     if (!bin) {
-      const dialog = Adw.MessageDialog.new(
-        prefs,
+      const dialog = Adw.AlertDialog.new(
         _("Restart Required"),
         _(
           "Quit and relaunch Sticky Notes to finish restoring from the data file. Until then, changes are kept in the built-in storage only.",
@@ -802,7 +807,7 @@ export function show_preferences_window(application: Application) {
       dialog.add_response("ok", _("OK"));
       dialog.set_default_response("ok");
       dialog.set_close_response("ok");
-      dialog.present();
+      dialog.present(prefs);
       return;
     }
     // Quit first (the replacement instance must not just forward to this
@@ -845,8 +850,7 @@ export function show_preferences_window(application: Application) {
 
     const probe = probe_data_file(target);
     if (probe.exists && !probe.valid) {
-      const dialog = Adw.MessageDialog.new(
-        prefs,
+      const dialog = Adw.AlertDialog.new(
         _("Cannot Use This File"),
         _(
           "“%s” is not a valid Sticky Notes data file (%s). Nothing was changed.",
@@ -855,7 +859,7 @@ export function show_preferences_window(application: Application) {
       dialog.add_response("ok", _("OK"));
       dialog.set_default_response("ok");
       dialog.set_close_response("ok");
-      dialog.present();
+      dialog.present(prefs);
       return;
     }
 
@@ -974,16 +978,15 @@ export function show_preferences_window(application: Application) {
   // both palettes side by side invited editing the inactive mode's
   // invisible fields.
   const style_manager = Adw.StyleManager.get_default();
+  const DARK_SLOT_FOR: Record<ColorDisplayField, StyleColorField> = {
+    bg: "bg_dark",
+    header: "header_dark",
+    fg: "fg_dark",
+    ink: "ink",
+    link: "link",
+  };
   const slot_for = (field: ColorDisplayField): StyleColorField =>
-    style_manager.dark
-      ? field === "bg"
-        ? "bg_dark"
-        : field === "header"
-          ? "header_dark"
-          : field === "fg"
-            ? "fg_dark"
-            : field
-      : field;
+    style_manager.dark ? DARK_SLOT_FOR[field] : field;
   const update_colors_description = () => {
     colors_group.description = style_manager.dark
       ? _(

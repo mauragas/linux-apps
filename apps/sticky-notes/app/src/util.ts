@@ -60,10 +60,12 @@ const get_settings = () => ({
   CONFIRM_DELETE: settings.get_boolean("confirm-delete"),
 });
 
-export let SETTINGS = get_settings();
+export const SETTINGS = get_settings();
 
 settings.connect("changed", () => {
-  SETTINGS = get_settings();
+  // Mutate in place: importers hold this binding for the process
+  // lifetime and read its fields at call time.
+  Object.assign(SETTINGS, get_settings());
 });
 
 export class Note extends GObject.Object {
@@ -534,45 +536,55 @@ export function collect_settings_snapshot(): SettingsSnapshot {
 export function apply_settings_snapshot(
   snapshot: Record<string, unknown>,
 ): void {
-  for (const key of SNAPSHOT_BOOL_KEYS) {
-    const value = snapshot[key];
-    if (typeof value !== "boolean") continue;
-    try {
-      settings.set_boolean(key, value);
-    } catch (error) {
-      console.error(`apply_settings_snapshot: ${key}: ${error}`);
-    }
-  }
-  for (const key of SNAPSHOT_INT_KEYS) {
-    const value = snapshot[key];
-    if (typeof value !== "number" || !Number.isFinite(value)) continue;
-    try {
-      settings.set_int(key, Math.round(value));
-    } catch (error) {
-      console.error(`apply_settings_snapshot: ${key}: ${error}`);
-    }
-  }
-  for (const key of SNAPSHOT_STRING_KEYS) {
-    const value = snapshot[key];
-    if (typeof value !== "string") continue;
-    try {
-      settings.set_string(key, value);
-    } catch (error) {
-      console.error(`apply_settings_snapshot: ${key}: ${error}`);
-    }
-  }
-  const defaultStyle = snapshot["default-style"];
-  if (typeof defaultStyle === "string") {
-    const style = (Style as unknown as Record<string, unknown>)[
-      defaultStyle
-    ];
-    if (typeof style === "number" && styles.includes(style as Style)) {
+  // One typed pass per snapshot key group: keys whose snapshot
+  // value fails the guard keep their current dconf value.
+  const apply_typed = <T>(
+    keys: readonly string[],
+    guard: (value: unknown) => value is T,
+    setter: (key: string, value: T) => void,
+  ) => {
+    for (const key of keys) {
+      const value = snapshot[key];
+      if (!guard(value)) continue;
       try {
-        settings.set_enum("default-style", style as Style);
+        setter(key, value);
       } catch (error) {
-        console.error(`apply_settings_snapshot: default-style: ${error}`);
+        console.error(`apply_settings_snapshot: ${key}: ${error}`);
       }
     }
+  };
+  apply_typed(
+    SNAPSHOT_BOOL_KEYS,
+    (value): value is boolean => typeof value === "boolean",
+    (key, value) => settings.set_boolean(key, value),
+  );
+  apply_typed(
+    SNAPSHOT_INT_KEYS,
+    (value): value is number =>
+      typeof value === "number" && Number.isFinite(value),
+    (key, value) => settings.set_int(key, Math.round(value)),
+  );
+  apply_typed(
+    SNAPSHOT_STRING_KEYS,
+    (value): value is string => typeof value === "string",
+    (key, value) => settings.set_string(key, value),
+  );
+  apply_default_style_snapshot(snapshot);
+}
+
+function apply_default_style_snapshot(
+  snapshot: Record<string, unknown>,
+): void {
+  const defaultStyle = snapshot["default-style"];
+  if (typeof defaultStyle !== "string") return;
+  const style = (Style as unknown as Record<string, unknown>)[defaultStyle];
+  if (typeof style !== "number" || !styles.includes(style as Style)) {
+    return;
+  }
+  try {
+    settings.set_enum("default-style", style as Style);
+  } catch (error) {
+    console.error(`apply_settings_snapshot: default-style: ${error}`);
   }
 }
 
@@ -647,12 +659,11 @@ export function ensure_style_colors_provider() {
   );
   const apply = () => {
     try {
-      style_colors_provider!.load_from_data(
+      style_colors_provider!.load_from_string(
         style_colors_css(
           resolve_style_colors(),
           Adw.StyleManager.get_default().dark,
         ),
-        -1,
       );
     } catch (error) {
       console.error(error);
@@ -667,8 +678,7 @@ export function ensure_style_colors_provider() {
 
 export const confirm_delete = (window: Gtk.Window, cb: () => void) => {
   if (SETTINGS.CONFIRM_DELETE) {
-    const dialog = Adw.MessageDialog.new(
-      window,
+    const dialog = Adw.AlertDialog.new(
       _("Delete Note?"),
       _("This action cannot be undone. If you want to hide the note, you can close it instead."),
     );
@@ -685,7 +695,7 @@ export const confirm_delete = (window: Gtk.Window, cb: () => void) => {
         cb();
       }
     });
-    dialog.present();
+    dialog.present(window);
   } else {
     cb();
   }
@@ -706,7 +716,8 @@ export const font_css = (font: string) => {
 
   const family = desc.get_family();
   if (family) {
-    rules.push(`font-family: '${family.replace(/'/g, "\\'")}';`);
+    const escaped_family = family.replaceAll("'", "\\'");
+    rules.push(`font-family: '${escaped_family}';`);
   }
   const size = desc.get_size();
   if (size > 0) {

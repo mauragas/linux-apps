@@ -23,7 +23,8 @@ app's tooling, commands, or conventions apply to another.
 5. **Verify everything before finishing** and report honestly what was and
    was not verified. Never claim something works or passes if it was not run.
 6. **Always resolve all warnings and errors.** Builds, typechecks, linters,
-   formatters, tests, and runtime checks must finish with zero warnings and
+   formatters, markdown lint, tests, runtime checks, and SonarQube/
+   SonarLint findings (where configured) must finish with zero warnings and
    zero errors in the touched scope — fix the root cause. Never silence a
    check, add a suppression/ignore, or leave a warning behind to make output
    look clean. A warning/error proven pre-existing and unrelated (verified
@@ -98,6 +99,17 @@ app's tooling, commands, or conventions apply to another.
   tests. Fix every failure **and warning** the change caused or exposed —
   resolve all warnings and errors before finishing (see golden rule 6),
   never by suppressing the check that reports them.
+- **Markdown and Sonar — always check and resolve.** Touched Markdown:
+  run markdown lint on every changed `.md` file (repo `.markdownlint*`
+  config if present, else `markdownlint` defaults + `.editorconfig`)
+  and fix every finding, including line-length (rewrap/reference links;
+  never disable a rule to get clean output). SonarQube/SonarLint where
+  configured (`sonar-project.properties`, CI job, connected mode,
+  server/export available): fetch current issues for the touched scope
+  (server API/export/CI results), fix all of them highest-severity first,
+  then recheck to prove clean — never claim Sonar-clean without server
+  data. Where Sonar is not configured (as in this repo today), state
+  that explicitly and do not imply scanner coverage.
 
 ## Manual testing — always, before finishing
 
@@ -122,8 +134,10 @@ Do not finish a task until each applicable item is checked:
 
 - [ ] Relevant build succeeds cleanly.
 - [ ] Formatter, linter, and typechecker pass with **zero warnings and zero
-      errors** remaining from the change — root cause fixed, no suppressions
-      added (or a pre-existing failure is proven pre-existing and reported).
+      errors** remaining from the change, including markdown lint on touched
+      docs and Sonar findings in scope where Sonar is configured — root cause
+      fixed, no suppressions added (or a pre-existing failure is proven
+      pre-existing and reported).
 - [ ] Automated tests pass, with new/updated coverage for the change.
 - [ ] The feature was manually tested end-to-end and behaves as intended.
 - [ ] `git status` / `git diff` reviewed: only intended files changed, no

@@ -59,7 +59,7 @@ Options:
 | *(none)* | Install **both** app and extension (default) |
 | `--app-only` | Install only the app (no extension) |
 | `--extension-only` | Install only the extension (no app build) |
-| `--link` | Extension: symlink this directory instead of copying (development) |
+| `--link` | Extension: symlink instead of copying (development) |
 | `--prefix=DIR` | App install prefix (default `~/.local`) |
 
 ### Manual app-only build (packagers/developers)
@@ -142,13 +142,14 @@ arrange your notes and stop moving them.
 The checkbox button in a note's formatting toolbar turns lines into a
 checklist: with text selected it converts the selected lines, with no
 selection the whole note except the title line (see "Note titles"
-below; select the title line too if you want it converted). Items are stored as plain Markdown task lines
-(`- [ ] item`), but in the note window each one shows a clickable
-checkbox icon instead of the literal prefix (the All Notes preview shows
-the plain text). Click the icon to check an item off (its text is struck
-through) or back on. Pressing the button again when every
-target line is already a checkbox item removes the checkboxes. Pressing
-Enter at the end of an item starts a new unchecked item, and Enter on an
+below; select the title line too if you want it converted). Items
+are stored as plain Markdown task lines (`- [ ] item`), but in the
+note window each one shows a clickable checkbox icon instead of the
+literal prefix (the All Notes preview shows the plain text). Click
+the icon to check an item off (its text is struck through) or back
+on. Pressing the button again when every target line is already a
+checkbox item removes the checkboxes. Pressing Enter at the end of
+an item starts a new unchecked item, and Enter on an
 empty item ends the list — like the plain `-` lists. Hand-typed or pasted
 `- [ ]`/`- [x]` lines work the same way.
 
@@ -304,7 +305,8 @@ Both (undo `./install.sh`):
 gnome-extensions disable sticky-notes
 rm -rf ~/.local/share/gnome-shell/extensions/sticky-notes
 ninja -C apps/sticky-notes/app/_build uninstall
-rm -rf ~/.local/share/io.github.mauragas.sticky-notes   # optional: deletes your notes
+# optional: deletes your notes
+rm -rf ~/.local/share/io.github.mauragas.sticky-notes
 ```
 
 Uninstalling never touches a configured data file — delete it yourself

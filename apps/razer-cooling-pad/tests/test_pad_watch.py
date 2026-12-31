@@ -15,7 +15,8 @@ from unittest import mock
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
 HELPER_PATH = SCRIPT_DIR / "src" / "cooling-pad-hid.py"
 MODULE_SPEC = importlib.util.spec_from_file_location("cooling_pad_hid", HELPER_PATH)
-assert MODULE_SPEC is not None and MODULE_SPEC.loader is not None
+assert MODULE_SPEC is not None
+assert MODULE_SPEC.loader is not None
 cooling_pad_hid = importlib.util.module_from_spec(MODULE_SPEC)
 sys.modules[MODULE_SPEC.name] = cooling_pad_hid
 MODULE_SPEC.loader.exec_module(cooling_pad_hid)
@@ -278,9 +279,11 @@ class SendNotificationTests(unittest.TestCase):
 
 
 class PadWatchStateMachineTests(unittest.TestCase):
-    def test_one_initial_notification_after_grace_per_episode(self) -> None:
+    def test_initial_notification_repeats_after_grace_per_episode(self) -> None:
         state = cooling_pad_hid.PadWatchState()
         notifier = FakeNotifier()
+        self.assertEqual(cooling_pad_hid.OFF_NOTIFICATION_COUNT, 3)
+        self.assertEqual(cooling_pad_hid.OFF_NOTIFICATION_REPEAT_SECONDS, 60)
 
         cooling_pad_hid.evaluate_pad_watch(state, now=100.0, off=True, readings=LOW_READINGS, notifier=notifier)
         cooling_pad_hid.evaluate_pad_watch(state, now=119.0, off=True, readings=LOW_READINGS, notifier=notifier)
@@ -296,9 +299,31 @@ class PadWatchStateMachineTests(unittest.TestCase):
         self.assertIsNone(replace_id)
         self.assertIn("CPU 50°C", body)
         self.assertIn("nvme0 35°C", body)
+        self.assertEqual(state.initial_count, 1)
+        self.assertEqual(state.last_initial_at, 120.0)
 
-        cooling_pad_hid.evaluate_pad_watch(state, now=300.0, off=True, readings=LOW_READINGS, notifier=notifier)
+        # No repeat before the repeat interval elapses.
+        cooling_pad_hid.evaluate_pad_watch(state, now=179.0, off=True, readings=LOW_READINGS, notifier=notifier)
         self.assertEqual(len(notifier.calls), 1)
+
+        # Second send is a fresh notification (no replace_id) carrying a
+        # fresh temperature snapshot.
+        warmer = [cooling_pad_hid.ThermalReading("cpu", "Tctl", 55.0)]
+        cooling_pad_hid.evaluate_pad_watch(state, now=180.0, off=True, readings=warmer, notifier=notifier)
+        self.assertEqual(len(notifier.calls), 2)
+        self.assertIsNone(notifier.calls[1][4])
+        self.assertIn("CPU 55°C", notifier.calls[1][1])
+        self.assertEqual(state.initial_count, 2)
+
+        cooling_pad_hid.evaluate_pad_watch(state, now=240.0, off=True, readings=LOW_READINGS, notifier=notifier)
+        self.assertEqual(len(notifier.calls), 3)
+        self.assertEqual(state.initial_count, 3)
+
+        # Capped at OFF_NOTIFICATION_COUNT total sends per episode.
+        cooling_pad_hid.evaluate_pad_watch(state, now=300.0, off=True, readings=LOW_READINGS, notifier=notifier)
+        cooling_pad_hid.evaluate_pad_watch(state, now=1000.0, off=True, readings=LOW_READINGS, notifier=notifier)
+        self.assertEqual(len(notifier.calls), 3)
+        self.assertTrue(all(call[4] is None for call in notifier.calls))
 
     def test_initial_failure_retries_on_next_tick(self) -> None:
         state = cooling_pad_hid.PadWatchState()
@@ -311,6 +336,14 @@ class PadWatchStateMachineTests(unittest.TestCase):
         cooling_pad_hid.evaluate_pad_watch(state, now=25.0, off=True, readings=LOW_READINGS, notifier=notifier)
         self.assertTrue(state.initial_notified)
         self.assertEqual(len(notifier.calls), 2)
+        # The failed send does not count or start the repeat interval:
+        # the next repeat is due 60s after the successful retry at t=25.
+        self.assertEqual(state.initial_count, 1)
+        cooling_pad_hid.evaluate_pad_watch(state, now=30.0, off=True, readings=LOW_READINGS, notifier=notifier)
+        self.assertEqual(len(notifier.calls), 2)
+        cooling_pad_hid.evaluate_pad_watch(state, now=85.0, off=True, readings=LOW_READINGS, notifier=notifier)
+        self.assertEqual(len(notifier.calls), 3)
+        self.assertEqual(state.initial_count, 2)
 
     def test_overheat_alerts_rate_limited_and_replace_notification(self) -> None:
         state = cooling_pad_hid.PadWatchState()
@@ -325,12 +358,22 @@ class PadWatchStateMachineTests(unittest.TestCase):
         self.assertEqual(replace_id, 42)
         self.assertIn("CPU 84°C", body)
 
+        # Between initial repeats, overheating still alerts immediately
+        # (rate-limited); the repeat due at t=80 is a fresh normal send.
         cooling_pad_hid.evaluate_pad_watch(state, now=80.0, off=True, readings=HOT_CPU_READINGS, notifier=notifier)
-        self.assertEqual(len(notifier.calls), 2)
-
-        cooling_pad_hid.evaluate_pad_watch(state, now=85.0, off=True, readings=HOT_CPU_READINGS, notifier=notifier)
         self.assertEqual(len(notifier.calls), 3)
-        self.assertEqual(notifier.calls[2][4], 43)
+        self.assertEqual(notifier.calls[2][0], "Cooling pad is off")
+        self.assertEqual(notifier.calls[2][2], "normal")
+        self.assertIsNone(notifier.calls[2][4])
+
+        cooling_pad_hid.evaluate_pad_watch(state, now=84.0, off=True, readings=HOT_CPU_READINGS, notifier=notifier)
+        self.assertEqual(len(notifier.calls), 3)
+
+        # Overheat repeat (60s after t=25) replaces the latest notification.
+        cooling_pad_hid.evaluate_pad_watch(state, now=85.0, off=True, readings=HOT_CPU_READINGS, notifier=notifier)
+        self.assertEqual(len(notifier.calls), 4)
+        self.assertEqual(notifier.calls[3][2], "critical")
+        self.assertEqual(notifier.calls[3][4], 44)
 
     def test_recovery_resets_silently_and_rearms(self) -> None:
         state = cooling_pad_hid.PadWatchState()
@@ -344,6 +387,8 @@ class PadWatchStateMachineTests(unittest.TestCase):
         self.assertEqual(len(notifier.calls), calls_before_recovery)
         self.assertIsNone(state.off_since)
         self.assertFalse(state.initial_notified)
+        self.assertEqual(state.initial_count, 0)
+        self.assertIsNone(state.last_initial_at)
         self.assertIsNone(state.notification_id)
 
         cooling_pad_hid.evaluate_pad_watch(state, now=40.0, off=True, readings=LOW_READINGS, notifier=notifier)
@@ -353,6 +398,11 @@ class PadWatchStateMachineTests(unittest.TestCase):
         self.assertEqual(len(notifier.calls), calls_before_recovery + 1)
         self.assertIsNone(notifier.calls[-1][4])
 
+        # The repeat schedule re-arms for the new episode too.
+        cooling_pad_hid.evaluate_pad_watch(state, now=120.0, off=True, readings=LOW_READINGS, notifier=notifier)
+        self.assertEqual(len(notifier.calls), calls_before_recovery + 2)
+        self.assertEqual(state.initial_count, 2)
+
     def test_no_sensors_still_sends_initial_and_stays_silent_after(self) -> None:
         state = cooling_pad_hid.PadWatchState()
         notifier = FakeNotifier()
@@ -360,10 +410,127 @@ class PadWatchStateMachineTests(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             cooling_pad_hid.evaluate_pad_watch(state, now=0.0, off=True, readings=[], notifier=notifier)
             cooling_pad_hid.evaluate_pad_watch(state, now=20.0, off=True, readings=[], notifier=notifier)
+            self.assertEqual(len(notifier.calls), 1)
+            cooling_pad_hid.evaluate_pad_watch(state, now=79.0, off=True, readings=[], notifier=notifier)
+            self.assertEqual(len(notifier.calls), 1)
+            cooling_pad_hid.evaluate_pad_watch(state, now=80.0, off=True, readings=[], notifier=notifier)
+            cooling_pad_hid.evaluate_pad_watch(state, now=140.0, off=True, readings=[], notifier=notifier)
             cooling_pad_hid.evaluate_pad_watch(state, now=200.0, off=True, readings=[], notifier=notifier)
+            cooling_pad_hid.evaluate_pad_watch(state, now=1000.0, off=True, readings=[], notifier=notifier)
+
+        # Repeats still go out (capped at 3), then silence: no overheating
+        # alerts can trigger without sensors.
+        self.assertEqual(len(notifier.calls), 3)
+        self.assertTrue(all("No temperature sensors" in call[1] for call in notifier.calls))
+
+    def test_off_notification_count_one_restores_single_send(self) -> None:
+        state = cooling_pad_hid.PadWatchState()
+        notifier = FakeNotifier()
+
+        with mock.patch.object(cooling_pad_hid, "OFF_NOTIFICATION_COUNT", 1):
+            cooling_pad_hid.evaluate_pad_watch(state, now=0.0, off=True, readings=LOW_READINGS, notifier=notifier)
+            cooling_pad_hid.evaluate_pad_watch(state, now=20.0, off=True, readings=LOW_READINGS, notifier=notifier)
+            cooling_pad_hid.evaluate_pad_watch(state, now=1000.0, off=True, readings=LOW_READINGS, notifier=notifier)
 
         self.assertEqual(len(notifier.calls), 1)
-        self.assertIn("No temperature sensors", notifier.calls[0][1])
+
+    def test_off_notification_delay_and_interval_are_configurable(self) -> None:
+        state = cooling_pad_hid.PadWatchState()
+        notifier = FakeNotifier()
+
+        with mock.patch.object(cooling_pad_hid, "OFF_GRACE_SECONDS", 5), \
+             mock.patch.object(cooling_pad_hid, "OFF_NOTIFICATION_COUNT", 2), \
+             mock.patch.object(cooling_pad_hid, "OFF_NOTIFICATION_REPEAT_SECONDS", 10):
+            cooling_pad_hid.evaluate_pad_watch(state, now=0.0, off=True, readings=LOW_READINGS, notifier=notifier)
+            cooling_pad_hid.evaluate_pad_watch(state, now=4.0, off=True, readings=LOW_READINGS, notifier=notifier)
+            self.assertEqual(notifier.calls, [])
+            cooling_pad_hid.evaluate_pad_watch(state, now=5.0, off=True, readings=LOW_READINGS, notifier=notifier)
+            self.assertEqual(len(notifier.calls), 1)
+            cooling_pad_hid.evaluate_pad_watch(state, now=14.0, off=True, readings=LOW_READINGS, notifier=notifier)
+            self.assertEqual(len(notifier.calls), 1)
+            cooling_pad_hid.evaluate_pad_watch(state, now=15.0, off=True, readings=LOW_READINGS, notifier=notifier)
+            self.assertEqual(len(notifier.calls), 2)
+            cooling_pad_hid.evaluate_pad_watch(state, now=100.0, off=True, readings=LOW_READINGS, notifier=notifier)
+            self.assertEqual(len(notifier.calls), 2)
+
+    def test_off_notification_env_tunables(self) -> None:
+        env_int = cooling_pad_hid._env_int
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(env_int("RAZER_COOLING_PAD_TEST", 3, minimum=0), 3)
+        with mock.patch.dict(os.environ, {"RAZER_COOLING_PAD_TEST": " 5 "}):
+            self.assertEqual(env_int("RAZER_COOLING_PAD_TEST", 3, minimum=0), 5)
+        with mock.patch.dict(os.environ, {"RAZER_COOLING_PAD_TEST": "junk"}):
+            self.assertEqual(env_int("RAZER_COOLING_PAD_TEST", 3, minimum=0), 3)
+        with mock.patch.dict(os.environ, {"RAZER_COOLING_PAD_TEST": ""}):
+            self.assertEqual(env_int("RAZER_COOLING_PAD_TEST", 3, minimum=0), 3)
+        with mock.patch.dict(os.environ, {"RAZER_COOLING_PAD_TEST": "-2"}):
+            self.assertEqual(env_int("RAZER_COOLING_PAD_TEST", 3, minimum=0), 0)
+            self.assertEqual(env_int("RAZER_COOLING_PAD_TEST", 3, minimum=1), 1)
+
+    def test_off_notification_defaults(self) -> None:
+        self.assertEqual(cooling_pad_hid.OFF_GRACE_SECONDS, 20)
+        self.assertEqual(cooling_pad_hid.OFF_NOTIFICATION_COUNT, 3)
+        self.assertEqual(cooling_pad_hid.OFF_NOTIFICATION_REPEAT_SECONDS, 60)
+
+    def test_off_notification_config_file_resolution(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            config_path = root / "razer-cooling-pad" / "off-notification.conf"
+            config_path.parent.mkdir(parents=True)
+            config_path.write_text(
+                "# written by the GUI\n"
+                "RAZER_COOLING_PAD_OFF_GRACE_SECONDS=45\n"
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT=5\n"
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS=junk\n"
+                "RAZER_COOLING_PAD_UNKNOWN=1\n"
+                "not a setting line\n",
+                encoding="utf-8",
+            )
+
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": temp_dir}, clear=True):
+                self.assertEqual(cooling_pad_hid.off_notification_config_path(), config_path)
+                self.assertEqual(
+                    cooling_pad_hid.read_off_notification_config(),
+                    {"delaySeconds": 45, "count": 5},
+                )
+                self.assertEqual(
+                    cooling_pad_hid.resolve_off_notification_settings(),
+                    {"delaySeconds": 45, "count": 5, "repeatSeconds": 60},
+                )
+
+            # Environment overrides the config file; invalid env is ignored.
+            env = {
+                "XDG_CONFIG_HOME": temp_dir,
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT": "2",
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS": "15",
+                "RAZER_COOLING_PAD_OFF_GRACE_SECONDS": "junk",
+            }
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(
+                    cooling_pad_hid.resolve_off_notification_settings(),
+                    {"delaySeconds": 45, "count": 2, "repeatSeconds": 15},
+                )
+
+            # Out-of-range file values are clamped.
+            config_path.write_text(
+                "RAZER_COOLING_PAD_OFF_GRACE_SECONDS=-3\n"
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT=0\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": temp_dir}, clear=True):
+                self.assertEqual(
+                    cooling_pad_hid.read_off_notification_config(),
+                    {"delaySeconds": 0, "count": 1},
+                )
+
+    def test_off_notification_config_missing_file_uses_defaults(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": temp_dir}, clear=True):
+                self.assertEqual(cooling_pad_hid.read_off_notification_config(), {})
+                self.assertEqual(
+                    cooling_pad_hid.resolve_off_notification_settings(),
+                    {"delaySeconds": 20, "count": 3, "repeatSeconds": 60},
+                )
 
     def test_thresholds_per_kind(self) -> None:
         exceeds = cooling_pad_hid.reading_exceeds_threshold
@@ -418,8 +585,8 @@ class RunPadWatchTickTests(unittest.TestCase):
         notifier = FakeNotifier()
         color_calls: list[tuple[int, int, int]] = []
 
-        def color_writer(red, green, blue):
-            color_calls.append((red, green, blue))
+        def color_writer(red, green, blue, breathing=False):
+            color_calls.append((red, green, blue, breathing))
 
         absent = {"present": False}
         cooling_pad_hid.run_pad_watch_tick(
@@ -444,8 +611,10 @@ class RunPadWatchTickTests(unittest.TestCase):
         )
         self.assertEqual(fan_calls, [present])
         self.assertEqual(state.off_since, 0.0)
-        # Fan readback known at 0 RPM while present counts as off: red applied.
-        self.assertEqual(color_calls, [cooling_pad_hid.PAD_OFF_RGB])
+        # Fan readback known at 0 RPM while present counts as off:
+        # breathing red applied.
+        self.assertEqual(color_calls, [(*cooling_pad_hid.PAD_OFF_RGB, True)])
+        self.assertEqual(state.applied_effect, cooling_pad_hid.WATCH_EFFECT_BREATHING)
 
     def test_color_follows_pad_state_and_only_changes_on_transition(self) -> None:
         state = cooling_pad_hid.PadWatchState()
@@ -455,8 +624,8 @@ class RunPadWatchTickTests(unittest.TestCase):
         def fan_reader(info):
             return {"fanStatusKnown": True, "rpm": rpm[0]}
 
-        def color_writer(red, green, blue):
-            color_calls.append((red, green, blue))
+        def color_writer(red, green, blue, breathing=False):
+            color_calls.append((red, green, blue, breathing))
 
         def tick(now):
             cooling_pad_hid.run_pad_watch_tick(
@@ -467,23 +636,50 @@ class RunPadWatchTickTests(unittest.TestCase):
 
         tick(0.0)
         tick(5.0)
-        self.assertEqual(color_calls, [cooling_pad_hid.PAD_ON_RGB])
+        self.assertEqual(color_calls, [(*cooling_pad_hid.PAD_ON_RGB, False)])
         self.assertEqual(state.applied_color, cooling_pad_hid.PAD_ON_RGB)
+        self.assertEqual(state.applied_effect, cooling_pad_hid.WATCH_EFFECT_STATIC)
 
         rpm[0] = 0
         tick(10.0)
         tick(15.0)
+        # Off state: breathing effect (not static) with the red color.
         self.assertEqual(
             color_calls,
-            [cooling_pad_hid.PAD_ON_RGB, cooling_pad_hid.PAD_OFF_RGB],
+            [
+                (*cooling_pad_hid.PAD_ON_RGB, False),
+                (*cooling_pad_hid.PAD_OFF_RGB, True),
+            ],
         )
         self.assertEqual(state.applied_color, cooling_pad_hid.PAD_OFF_RGB)
+        self.assertEqual(state.applied_effect, cooling_pad_hid.WATCH_EFFECT_BREATHING)
+
+    def test_same_red_color_rewritten_when_effect_changes_to_breathing(self) -> None:
+        # Static red already applied (e.g. a manual red override) must be
+        # rewritten as breathing red when the pad goes off, even though
+        # the color itself is unchanged.
+        state = cooling_pad_hid.PadWatchState()
+        state.applied_color = cooling_pad_hid.PAD_OFF_RGB
+        state.applied_effect = cooling_pad_hid.WATCH_EFFECT_STATIC
+        color_calls: list[tuple[int, int, int, bool]] = []
+
+        def writer(red, green, blue, breathing=False):
+            color_calls.append((red, green, blue, breathing))
+
+        info = {"present": True}
+        cooling_pad_hid.apply_watch_color(state, info, off=True, color_writer=writer)
+        self.assertEqual(color_calls, [(*cooling_pad_hid.PAD_OFF_RGB, True)])
+        self.assertEqual(state.applied_effect, cooling_pad_hid.WATCH_EFFECT_BREATHING)
+
+        # Breathing red already applied: no rewrite on the next tick.
+        cooling_pad_hid.apply_watch_color(state, info, off=True, color_writer=writer)
+        self.assertEqual(len(color_calls), 1)
 
     def test_color_failure_is_not_applied_and_retries_next_tick(self) -> None:
         state = cooling_pad_hid.PadWatchState()
         color_calls: list[tuple[int, int, int]] = []
 
-        def failing_writer(red, green, blue):
+        def failing_writer(red, green, blue, breathing=False):
             color_calls.append((red, green, blue))
             raise cooling_pad_hid.RazerProtocolError("led write failed")
 
@@ -498,7 +694,7 @@ class RunPadWatchTickTests(unittest.TestCase):
             )
         self.assertIsNone(state.applied_color)
 
-        def succeeding_writer(red, green, blue):
+        def succeeding_writer(red, green, blue, breathing=False):
             color_calls.append((red, green, blue))
 
         cooling_pad_hid.run_pad_watch_tick(
@@ -518,7 +714,7 @@ class RunPadWatchTickTests(unittest.TestCase):
             state, {"present": False}, now=0.0,
             fan_status_reader=lambda info: {},
             readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-            color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+            color_writer=lambda r, g, b, breathing=False: color_calls.append((r, g, b, breathing)),
             state_reader=_fake_state_reader(20),
         )
 
@@ -540,7 +736,7 @@ class RunPadWatchTickTests(unittest.TestCase):
             {"present": True, "usbDevicePath": "/dev/bus/usb/005/014"},
             now=0.0, fan_status_reader=fan_reader,
             readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-            color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+            color_writer=lambda r, g, b, breathing=False: color_calls.append((r, g, b, breathing)),
             state_reader=_fake_state_reader(20),
         )
         self.assertEqual(color_calls, [])
@@ -552,10 +748,10 @@ class RunPadWatchTickTests(unittest.TestCase):
             {"present": True, "usbDevicePath": "/dev/bus/usb/005/015"},
             now=5.0, fan_status_reader=fan_reader,
             readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-            color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+            color_writer=lambda r, g, b, breathing=False: color_calls.append((r, g, b, breathing)),
             state_reader=_fake_state_reader(20),
         )
-        self.assertEqual(color_calls, [cooling_pad_hid.PAD_ON_RGB])
+        self.assertEqual(color_calls, [(*cooling_pad_hid.PAD_ON_RGB, False)])
         self.assertEqual(state.last_device_identity, "/dev/bus/usb/005/015")
 
     def test_tick_normalizes_manual_percent_from_state_file(self) -> None:
@@ -566,7 +762,7 @@ class RunPadWatchTickTests(unittest.TestCase):
             state, {"present": True}, now=0.0,
             fan_status_reader=lambda info: {"fanStatusKnown": True, "rpm": 1000},
             readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-            color_writer=lambda r, g, b: None,
+            color_writer=lambda r, g, b, breathing=False: None,
             percent_writer=percent_calls.append,
             state_reader=_fake_state_reader(50),
         )
@@ -583,7 +779,7 @@ class RunPadWatchTickTests(unittest.TestCase):
                 state, {"present": True}, now=0.0,
                 fan_status_reader=lambda info: {"fanStatusKnown": True, "rpm": 1000},
                 readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-                color_writer=lambda r, g, b: None,
+                color_writer=lambda r, g, b, breathing=False: None,
                 percent_writer=percent_calls.append,
                 state_reader=lambda m=manual: {"percent": m, "manualPercent": m},
             )
@@ -602,7 +798,7 @@ class RunPadWatchTickTests(unittest.TestCase):
                 state, {"present": True}, now=0.0,
                 fan_status_reader=lambda info, r=rpm: {"fanStatusKnown": True, "rpm": r},
                 readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-                color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+                color_writer=lambda r, g, b, breathing=False: color_calls.append((r, g, b, breathing)),
                 percent_writer=lambda percent: None,
                 state_reader=lambda: {
                     "percent": 20,
@@ -610,8 +806,10 @@ class RunPadWatchTickTests(unittest.TestCase):
                 },
             )
 
-            self.assertEqual(color_calls, [(0, 0, 255)])
+            # Manual color is always static, even when the fan reads off.
+            self.assertEqual(color_calls, [(0, 0, 255, False)])
             self.assertEqual(state.applied_color, (0, 0, 255))
+            self.assertEqual(state.applied_effect, cooling_pad_hid.WATCH_EFFECT_STATIC)
 
     def test_tick_manual_zero_holds_without_off_notifications(self) -> None:
         state = cooling_pad_hid.PadWatchState()
@@ -624,7 +822,7 @@ class RunPadWatchTickTests(unittest.TestCase):
                 state, {"present": True}, now=now,
                 fan_status_reader=lambda info: {"fanStatusKnown": True, "rpm": 0},
                 readings_reader=lambda: LOW_READINGS, notifier=notifier,
-                color_writer=lambda r, g, b: color_calls.append((r, g, b)),
+                color_writer=lambda r, g, b, breathing=False: color_calls.append((r, g, b, breathing)),
                 percent_writer=percent_calls.append,
                 state_reader=lambda: {"percent": 0, "manualPercent": 0},
             )
@@ -635,7 +833,42 @@ class RunPadWatchTickTests(unittest.TestCase):
         self.assertEqual(percent_calls, [])
         self.assertEqual(state.fan_percent, 0)
         self.assertEqual(notifier.calls, [])
-        self.assertEqual(color_calls, [cooling_pad_hid.PAD_OFF_RGB])
+        # Fan stopped on purpose still shows the breathing-red off state.
+        self.assertEqual(color_calls, [(*cooling_pad_hid.PAD_OFF_RGB, True)])
+
+    def test_tick_reads_off_notification_settings_from_config_file(self) -> None:
+        # The GUI writes this file; the tick re-reads it live, so custom
+        # delay/count apply without restarting the daemon.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "razer-cooling-pad" / "off-notification.conf"
+            config_path.parent.mkdir(parents=True)
+            config_path.write_text(
+                "RAZER_COOLING_PAD_OFF_GRACE_SECONDS=5\n"
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT=1\n"
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS=10\n",
+                encoding="utf-8",
+            )
+            state = cooling_pad_hid.PadWatchState()
+            notifier = FakeNotifier()
+
+            def tick(now):
+                cooling_pad_hid.run_pad_watch_tick(
+                    state, {"present": False}, now=now,
+                    fan_status_reader=lambda info: {},
+                    readings_reader=lambda: LOW_READINGS, notifier=notifier,
+                    color_writer=lambda r, g, b, breathing=False: None,
+                    state_reader=_fake_state_reader(20),
+                )
+
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": temp_dir}, clear=True):
+                tick(0.0)
+                tick(5.0)
+                self.assertEqual(len(notifier.calls), 1)
+                # File count=1 (not the default 3): no repeats follow.
+                tick(15.0)
+                tick(100.0)
+                self.assertEqual(len(notifier.calls), 1)
+                self.assertEqual(state.initial_count, 1)
 
 
 HOT_BOOST_READINGS = [
@@ -724,7 +957,7 @@ class FanBoostTests(unittest.TestCase):
             cooling_pad_hid.run_pad_watch_tick(
                 state, {"present": True}, now=now, fan_status_reader=fan_reader,
                 readings_reader=lambda: readings[0], notifier=FakeNotifier(),
-                color_writer=lambda r, g, b: None,
+                color_writer=lambda r, g, b, breathing=False: None,
                 percent_writer=percent_writer,
                 state_reader=lambda: {"percent": file_percent[0]},
             )
@@ -755,7 +988,7 @@ class FanBoostTests(unittest.TestCase):
             state, {"present": False}, now=10.0,
             fan_status_reader=lambda info: {},
             readings_reader=lambda: LOW_READINGS, notifier=FakeNotifier(),
-            color_writer=lambda r, g, b: None,
+            color_writer=lambda r, g, b, breathing=False: None,
             percent_writer=percent_calls.append,
             state_reader=_fake_state_reader(30),
         )
@@ -781,7 +1014,7 @@ class FanBoostTests(unittest.TestCase):
                 state, {"present": True}, now=now,
                 fan_status_reader=lambda info: {"fanStatusKnown": True, "rpm": 1000},
                 readings_reader=lambda: HOT_BOOST_READINGS, notifier=FakeNotifier(),
-                color_writer=lambda r, g, b: None,
+                color_writer=lambda r, g, b, breathing=False: None,
                 percent_writer=percent_writer,
                 state_reader=lambda: {"percent": file_percent[0], "manualPercent": 10},
             )
@@ -810,7 +1043,7 @@ class FanBoostTests(unittest.TestCase):
             cooling_pad_hid.run_pad_watch_tick(
                 state, {"present": True}, now=now, fan_status_reader=fan_reader,
                 readings_reader=lambda: HOT_BOOST_READINGS, notifier=FakeNotifier(),
-                color_writer=lambda r, g, b: None, percent_writer=flaky_writer,
+                color_writer=lambda r, g, b, breathing=False: None, percent_writer=flaky_writer,
                 state_reader=_fake_state_reader(20),
             )
 
@@ -981,6 +1214,52 @@ class ActualFanStatusTests(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertIn("hidraw7", str(result["error"]))
 
+    def test_breathing_color_packet_layout(self) -> None:
+        # Extended-matrix breathing (single color): class 0x0F cmd 0x02,
+        # args [varstore, led, effect 0x02, colours 0x01, 0x00, 0x01, RGB] --
+        # the static packet with effect/count-arg changed (OpenRazer
+        # razer_chroma_extended_matrix_effect_breathing_single).
+        packet = cooling_pad_hid.build_breathing_color_packet(255, 0, 0)
+        self.assertEqual(packet[6], 9)
+        self.assertEqual((packet[7], packet[8]), (0x0F, 0x02))
+        self.assertEqual(
+            list(packet[9:18]),
+            [0x01, 0x05, 0x02, 0x01, 0x00, 0x01, 255, 0, 0],
+        )
+        self.assertEqual(packet[89], cooling_pad_hid.calculate_crc(packet))
+
+        static = cooling_pad_hid.build_static_color_packet(255, 0, 0)
+        self.assertEqual(
+            list(static[9:18]),
+            [0x01, 0x05, 0x01, 0x00, 0x00, 0x01, 255, 0, 0],
+        )
+
+    def test_write_breathing_color_missing_hidraw_node_is_error_result(self) -> None:
+        with mock.patch.object(
+            cooling_pad_hid, "find_cooling_pad_device", return_value=self._info()
+        ), mock.patch.object(
+            cooling_pad_hid,
+            "open_device",
+            side_effect=FileNotFoundError(2, "No such file or directory", "/dev/hidraw7"),
+        ):
+            result = cooling_pad_hid.write_breathing_color(255, 0, 0)
+
+        self.assertFalse(result["ok"])
+        self.assertIn("hidraw7", str(result["error"]))
+
+    def test_write_watch_color_dispatches_on_breathing_flag(self) -> None:
+        with mock.patch.object(
+            cooling_pad_hid, "write_breathing_color", return_value={"ok": True}
+        ) as breathing_write, mock.patch.object(
+            cooling_pad_hid, "write_static_color", return_value={"ok": True}
+        ) as static_write:
+            cooling_pad_hid._write_watch_color(255, 0, 0, breathing=True)
+            breathing_write.assert_called_once_with(255, 0, 0)
+            static_write.assert_not_called()
+
+            cooling_pad_hid._write_watch_color(0, 255, 0)
+            static_write.assert_called_once_with(0, 255, 0)
+
     def test_watch_tick_defaults_to_actual_fan_reader(self) -> None:
         default = inspect.signature(cooling_pad_hid.run_pad_watch_tick).parameters[
             "fan_status_reader"
@@ -990,11 +1269,14 @@ class ActualFanStatusTests(unittest.TestCase):
 
 class ThermalStatusTests(unittest.TestCase):
     def test_read_thermal_status_shape(self) -> None:
-        with mock.patch.object(
-            cooling_pad_hid,
-            "read_temperatures",
-            return_value=[cooling_pad_hid.ThermalReading("cpu", "Tctl", 50.04)],
-        ):
+        # Isolate from any real user config file / environment overrides.
+        with tempfile.TemporaryDirectory() as temp_dir, \
+             mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": temp_dir}, clear=True), \
+             mock.patch.object(
+                 cooling_pad_hid,
+                 "read_temperatures",
+                 return_value=[cooling_pad_hid.ThermalReading("cpu", "Tctl", 50.04)],
+             ):
             status = cooling_pad_hid.read_thermal_status({"present": False})
 
         self.assertTrue(status["ok"])
@@ -1006,6 +1288,29 @@ class ThermalStatusTests(unittest.TestCase):
             [{"kind": "cpu", "label": "Tctl", "celsius": 50.0}],
         )
         self.assertEqual(status["thresholds"], {"cpu": 80, "gpu": 80, "ssd": 70})
+        self.assertEqual(
+            status["offNotification"],
+            {"count": 3, "delaySeconds": 20, "repeatSeconds": 60},
+        )
+
+    def test_thermal_status_reports_config_file_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            config_path = Path(temp_dir) / "razer-cooling-pad" / "off-notification.conf"
+            config_path.parent.mkdir(parents=True)
+            config_path.write_text(
+                "RAZER_COOLING_PAD_OFF_GRACE_SECONDS=7\n"
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT=2\n"
+                "RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS=9\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": temp_dir}, clear=True), \
+                 mock.patch.object(cooling_pad_hid, "read_temperatures", return_value=[]):
+                status = cooling_pad_hid.read_thermal_status({"present": False})
+
+        self.assertEqual(
+            status["offNotification"],
+            {"count": 2, "delaySeconds": 7, "repeatSeconds": 9},
+        )
 
 
 if __name__ == "__main__":

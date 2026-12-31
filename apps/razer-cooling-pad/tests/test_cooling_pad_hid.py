@@ -11,7 +11,8 @@ from unittest import mock
 SCRIPT_DIR = Path(__file__).resolve().parents[1]
 HELPER_PATH = SCRIPT_DIR / "src" / "cooling-pad-hid.py"
 MODULE_SPEC = importlib.util.spec_from_file_location("cooling_pad_hid", HELPER_PATH)
-assert MODULE_SPEC is not None and MODULE_SPEC.loader is not None
+assert MODULE_SPEC is not None
+assert MODULE_SPEC.loader is not None
 cooling_pad_hid = importlib.util.module_from_spec(MODULE_SPEC)
 sys.modules[MODULE_SPEC.name] = cooling_pad_hid
 MODULE_SPEC.loader.exec_module(cooling_pad_hid)
@@ -59,6 +60,38 @@ class CoolingPadHidTests(unittest.TestCase):
         assert state is not None
         self.assertEqual(state["percent"], 15)
         self.assertEqual(state["color"], {"red": 255, "green": 0, "blue": 0})
+
+    def test_runtime_dir_fallback_is_private_per_user_dir(self) -> None:
+        # Without XDG_RUNTIME_DIR the keepalive files must not land
+        # directly in the publicly writable system temp dir (S5443):
+        # they go in a 0700 dir named for this user.
+        with tempfile.TemporaryDirectory() as temp_dir, \
+             mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(cooling_pad_hid.tempfile, "gettempdir", return_value=temp_dir):
+            runtime_dir = cooling_pad_hid.runtime_dir()
+
+            self.assertEqual(
+                runtime_dir,
+                Path(temp_dir) / f"razer-cooling-pad-{os.getuid()}",
+            )
+            self.assertEqual(runtime_dir.stat().st_mode & 0o777, 0o700)
+
+    def test_runtime_dir_fallback_refuses_symlinked_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir, \
+             mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(cooling_pad_hid.tempfile, "gettempdir", return_value=temp_dir):
+            target = Path(temp_dir) / "elsewhere"
+            target.mkdir()
+            candidate = Path(temp_dir) / f"razer-cooling-pad-{os.getuid()}"
+            candidate.symlink_to(target, target_is_directory=True)
+
+            with self.assertRaises(RuntimeError):
+                cooling_pad_hid.runtime_dir()
+
+    def test_runtime_dir_prefers_xdg_runtime_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with mock.patch.dict(os.environ, {"XDG_RUNTIME_DIR": temp_dir}, clear=False):
+                self.assertEqual(cooling_pad_hid.runtime_dir(), Path(temp_dir))
 
     def test_release_keepalive_control_releases_fan_to_device_default(self) -> None:
         off_report = bytearray(b"off")

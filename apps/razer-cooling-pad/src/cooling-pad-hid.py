@@ -8,6 +8,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import fcntl
 from dataclasses import dataclass
@@ -47,6 +48,8 @@ DEVICE_MODE_DRIVER = 0x03
 RESPONSE_STATUS_SUCCESS = 0x02
 EXTENDED_MATRIX_VARIABLE_STORAGE = 0x01
 EXTENDED_MATRIX_LED_ID = 0x05
+EXTENDED_MATRIX_EFFECT_STATIC = 0x01
+EXTENDED_MATRIX_EFFECT_BREATHING = 0x02
 MAX_BRIGHTNESS = 0xFF
 SHUTDOWN_BRIGHTNESS_PERCENT = 0
 SHUTDOWN_FAN_PERCENT = 0
@@ -61,7 +64,99 @@ FAN_KEEPALIVE_INTERVAL_MS = 750
 FAN_KEEPALIVE_VERIFY_TIMEOUT_MS = 2500
 FAN_KEEPALIVE_PID_BASENAME = f"razer-cooling-pad-fan-{os.getuid()}.pid"
 FAN_KEEPALIVE_STATE_BASENAME = f"razer-cooling-pad-fan-{os.getuid()}.json"
-OFF_GRACE_SECONDS = 20
+
+
+def _parse_int_value(raw: str | None, *, minimum: int) -> int | None:
+    """Parse an integer setting, clamped to ``minimum``; None if invalid."""
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return max(minimum, int(raw.strip()))
+    except ValueError:
+        return None
+
+
+def _env_int(name: str, default: int, *, minimum: int) -> int:
+    """Integer tunable overridable via environment; invalid values fall back."""
+    parsed = _parse_int_value(os.environ.get(name), minimum=minimum)
+    return default if parsed is None else parsed
+
+
+# Delay before the first "pad is off" notification of an episode (after
+# login/daemon start and after every later on->off transition), how many
+# times that notification is sent in total, and the interval between those
+# sends. Configurable via the GUI (which writes the XDG config file below,
+# read live by the daemon on every watch tick) and via environment
+# variables, which override the config file, e.g. via a systemd user
+# drop-in (`systemctl --user edit razer-cooling-pad.service`):
+#   Environment=RAZER_COOLING_PAD_OFF_GRACE_SECONDS=20
+#   Environment=RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT=3
+#   Environment=RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS=60
+# A count of 1 restores the single-notification behavior. Invalid values
+# are ignored (falling back to the next layer/default); counts below 1
+# and delays below 0 are clamped. The constants below capture the
+# environment layer at import for callers that pass no explicit settings.
+OFF_GRACE_SECONDS = _env_int("RAZER_COOLING_PAD_OFF_GRACE_SECONDS", 20, minimum=0)
+OFF_NOTIFICATION_COUNT = _env_int(
+    "RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT", 3, minimum=1
+)
+OFF_NOTIFICATION_REPEAT_SECONDS = _env_int(
+    "RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS", 60, minimum=0
+)
+OFF_NOTIFICATION_DEFAULTS = {"delaySeconds": 20, "count": 3, "repeatSeconds": 60}
+_OFF_NOTIFICATION_ENV_KEYS = {
+    "delaySeconds": ("RAZER_COOLING_PAD_OFF_GRACE_SECONDS", 0),
+    "count": ("RAZER_COOLING_PAD_OFF_NOTIFICATION_COUNT", 1),
+    "repeatSeconds": ("RAZER_COOLING_PAD_OFF_NOTIFICATION_REPEAT_SECONDS", 0),
+}
+_OFF_NOTIFICATION_CONFIG_BASENAME = "off-notification.conf"
+
+
+def off_notification_config_path() -> Path:
+    config_home = os.environ.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")
+    return Path(config_home) / "razer-cooling-pad" / _OFF_NOTIFICATION_CONFIG_BASENAME
+
+
+def read_off_notification_config(
+    path: Path | None = None,
+) -> dict[str, int]:
+    """Settings from the GUI-written config file; only valid lines present."""
+    text = read_text(path or off_notification_config_path())
+    if text is None:
+        return {}
+    env_to_setting = {
+        env_name: (setting, minimum)
+        for setting, (env_name, minimum) in _OFF_NOTIFICATION_ENV_KEYS.items()
+    }
+    settings: dict[str, int] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        key, separator, raw_value = stripped.partition("=")
+        if not separator:
+            continue
+        mapped = env_to_setting.get(key.strip())
+        if mapped is None:
+            continue
+        setting, minimum = mapped
+        parsed = _parse_int_value(raw_value, minimum=minimum)
+        if parsed is not None:
+            settings[setting] = parsed
+    return settings
+
+
+def resolve_off_notification_settings(
+    path: Path | None = None,
+) -> dict[str, int]:
+    """Effective settings: defaults < config file < environment variables."""
+    settings = dict(OFF_NOTIFICATION_DEFAULTS)
+    settings.update(read_off_notification_config(path))
+    for setting, (env_name, minimum) in _OFF_NOTIFICATION_ENV_KEYS.items():
+        parsed = _parse_int_value(os.environ.get(env_name), minimum=minimum)
+        if parsed is not None:
+            settings[setting] = parsed
+    return settings
 WATCH_POLL_SECONDS = 5
 OVERHEAT_REPEAT_SECONDS = 60
 CPU_TEMP_THRESHOLD_C = 80
@@ -88,6 +183,9 @@ INITIAL_NOTIFICATION_EXPIRE_MS = 0
 OVERHEAT_NOTIFICATION_EXPIRE_MS = 120_000
 PAD_OFF_RGB = (255, 0, 0)
 PAD_ON_RGB = (0, 255, 0)
+# Watcher LED effects: breathing red while the fan is off, static otherwise.
+WATCH_EFFECT_STATIC = "static"
+WATCH_EFFECT_BREATHING = "breathing"
 
 
 class RazerProtocolError(RuntimeError):
@@ -153,8 +251,32 @@ def usb_permission_hint() -> str:
     )
 
 
+def _private_fallback_runtime_dir() -> Path:
+    """Per-user 0700 directory under the system temp dir.
+
+    The temp dir itself is publicly writable, so the keepalive pid/state
+    files must not live in it directly: another local user could
+    pre-create or symlink those predictable names, and the pid/state
+    writes follow symlinks. Refuse a pre-created path that is a symlink
+    or owned by someone else instead of writing through it.
+    """
+    candidate = Path(tempfile.gettempdir()) / f"razer-cooling-pad-{os.getuid()}"
+    candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if (
+        candidate.is_symlink()
+        or not candidate.is_dir()
+        or candidate.lstat().st_uid != os.getuid()
+    ):
+        raise RuntimeError(f"Refusing to use unsafe runtime directory: {candidate}")
+    candidate.chmod(0o700)
+    return candidate
+
+
 def runtime_dir() -> Path:
-    return Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp")
+    configured = os.environ.get("XDG_RUNTIME_DIR")
+    if configured:
+        return Path(configured)
+    return _private_fallback_runtime_dir()
 
 
 def fan_keepalive_pid_path() -> Path:
@@ -382,6 +504,21 @@ def read_keepalive_color(state: dict[str, object] | None) -> tuple[int, int, int
     return normalize_keepalive_color(state.get("color"))
 
 
+def _non_empty_string(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _usb_device_path_from_candidates(candidates: object) -> str | None:
+    if not isinstance(candidates, list):
+        return None
+    for candidate in candidates:
+        if isinstance(candidate, dict):
+            usb_path = _non_empty_string(candidate.get("usbDevicePath"))
+            if usb_path is not None:
+                return usb_path
+    return None
+
+
 def get_keepalive_device_identity(info: dict[str, object]) -> str | None:
     # Prefer the stable USB device path: hidraw names flap on every
     # fan-write rebind (hidraw7 <-> hidraw8 <-> hidraw11), and treating
@@ -389,21 +526,17 @@ def get_keepalive_device_identity(info: dict[str, object]) -> str | None:
     # the watcher rewrote green (red/green switching). find_cooling_pad_
     # device() carries usbDevicePath only inside candidates, not at the
     # top level, so look there too -- all candidates are the same pad.
-    usb_path = info.get("usbDevicePath")
-    if isinstance(usb_path, str) and usb_path:
+    usb_path = _non_empty_string(info.get("usbDevicePath"))
+    if usb_path is not None:
         return usb_path
 
-    candidates = info.get("candidates")
-    if isinstance(candidates, list):
-        for candidate in candidates:
-            if isinstance(candidate, dict):
-                candidate_usb_path = candidate.get("usbDevicePath")
-                if isinstance(candidate_usb_path, str) and candidate_usb_path:
-                    return candidate_usb_path
+    candidate_usb_path = _usb_device_path_from_candidates(info.get("candidates"))
+    if candidate_usb_path is not None:
+        return candidate_usb_path
 
     for key in ("hidrawPath", "hidrawName"):
-        value = info.get(key)
-        if isinstance(value, str) and value:
+        value = _non_empty_string(info.get(key))
+        if value is not None:
             return value
 
     return None
@@ -796,13 +929,20 @@ class ThermalReading:
 class PadWatchState:
     off_since: float | None = None
     initial_notified: bool = False
+    # Successful "pad is off" sends this episode and when the last one
+    # went out; repeats are scheduled from the latter.
+    initial_count: int = 0
+    last_initial_at: float | None = None
     last_overheat_at: float | None = None
     notification_id: int | None = None
     last_check_at: float | None = None
     no_sensors_logged: bool = False
-    # Last LED color successfully applied by the watcher; intentionally not
-    # cleared by reset(), which only ends the notification episode.
+    # Last LED color/effect successfully applied by the watcher;
+    # intentionally not cleared by reset(), which only ends the
+    # notification episode. Defaults to static: previously every watcher
+    # write was static, and a None color still forces the first write.
     applied_color: tuple[int, int, int] | None = None
+    applied_effect: str = WATCH_EFFECT_STATIC
     last_device_identity: str | None = None
     # Thermal fan boost; intentionally not cleared by reset() either.
     fan_percent: int = DEFAULT_FAN_PERCENT
@@ -813,6 +953,8 @@ class PadWatchState:
     def reset(self) -> None:
         self.off_since = None
         self.initial_notified = False
+        self.initial_count = 0
+        self.last_initial_at = None
         self.last_overheat_at = None
         self.notification_id = None
         self.no_sensors_logged = False
@@ -821,6 +963,10 @@ class PadWatchState:
         self.boosted = False
         self.high_since = None
         self.low_since = None
+
+    def invalidate_applied_color(self) -> None:
+        self.applied_color = None
+        self.applied_effect = WATCH_EFFECT_STATIC
 
 
 def _watch_log(message: str) -> None:
@@ -859,6 +1005,54 @@ def _nvme_friendly_label(entry: Path, fallback_index: int) -> str:
     return f"nvme{fallback_index}"
 
 
+_HWMON_KIND_DRIVERS = (
+    ("ssd", SSD_HWMON_DRIVERS),
+    ("cpu", CPU_HWMON_DRIVERS),
+    ("gpu", GPU_HWMON_DRIVERS),
+)
+
+
+def _hwmon_kind(driver: str) -> str | None:
+    for kind, drivers in _HWMON_KIND_DRIVERS:
+        if driver in drivers:
+            return kind
+    return None
+
+
+def _choose_hwmon_temp(
+    kind: str, temps: list[tuple[int, str, float]]
+) -> tuple[int, str, float]:
+    if kind == "cpu":
+        preferred = next(
+            (temp for temp in temps if temp[1] == "Tctl" or "Package" in temp[1]),
+            None,
+        )
+    else:
+        preferred = next((temp for temp in temps if temp[1] == "edge"), None)
+    if preferred is not None:
+        return preferred
+    return max(temps, key=lambda temp: temp[2])
+
+
+def _hwmon_reading(
+    entry: Path,
+    kind: str,
+    temps: list[tuple[int, str, float]],
+    ssd_index: int,
+) -> tuple[ThermalReading | None, int]:
+    if kind != "ssd":
+        chosen = _choose_hwmon_temp(kind, temps)
+        return ThermalReading(kind, chosen[1] or kind.upper(), chosen[2]), ssd_index
+
+    composite = next((temp for temp in temps if temp[0] == 1), None)
+    if composite is None:
+        return None, ssd_index
+    reading = ThermalReading(
+        kind, _nvme_friendly_label(entry, ssd_index), composite[2]
+    )
+    return reading, ssd_index + 1
+
+
 def read_hwmon_temperatures(
     root: Path = Path("/sys/class/hwmon"),
 ) -> list[ThermalReading]:
@@ -873,40 +1067,15 @@ def read_hwmon_temperatures(
         driver = read_text(entry / "name")
         if driver is None:
             continue
-
-        if driver in SSD_HWMON_DRIVERS:
-            kind = "ssd"
-        elif driver in CPU_HWMON_DRIVERS:
-            kind = "cpu"
-        elif driver in GPU_HWMON_DRIVERS:
-            kind = "gpu"
-        else:
+        kind = _hwmon_kind(driver)
+        if kind is None:
             continue
-
         temps = _read_hwmon_temps(entry)
         if not temps:
             continue
-
-        if kind == "ssd":
-            composite = next((temp for temp in temps if temp[0] == 1), None)
-            if composite is None:
-                continue
-            readings.append(
-                ThermalReading(kind, _nvme_friendly_label(entry, ssd_index), composite[2])
-            )
-            ssd_index += 1
-            continue
-
-        if kind == "cpu":
-            chosen = next(
-                (temp for temp in temps if temp[1] == "Tctl" or "Package" in temp[1]),
-                None,
-            )
-        else:
-            chosen = next((temp for temp in temps if temp[1] == "edge"), None)
-        if chosen is None:
-            chosen = max(temps, key=lambda temp: temp[2])
-        readings.append(ThermalReading(kind, chosen[1] or kind.upper(), chosen[2]))
+        reading, ssd_index = _hwmon_reading(entry, kind, temps, ssd_index)
+        if reading is not None:
+            readings.append(reading)
 
     kind_order = {"cpu": 0, "gpu": 1, "ssd": 2}
     return sorted(readings, key=lambda reading: (kind_order[reading.kind], reading.label))
@@ -1097,62 +1266,100 @@ def is_pad_off(info: dict[str, object], fan_status: dict[str, object]) -> bool:
     )
 
 
-def evaluate_pad_watch(
+def _resolve_off_notification_timing(
+    off_grace_seconds: int | None,
+    off_notification_count: int | None,
+    off_notification_repeat_seconds: int | None,
+) -> tuple[int, int, int]:
+    """(grace, count, repeat); explicit settings win over the constants."""
+    grace_seconds = (
+        OFF_GRACE_SECONDS if off_grace_seconds is None else max(0, off_grace_seconds)
+    )
+    count_setting = (
+        OFF_NOTIFICATION_COUNT
+        if off_notification_count is None
+        else off_notification_count
+    )
+    repeat_seconds = (
+        OFF_NOTIFICATION_REPEAT_SECONDS
+        if off_notification_repeat_seconds is None
+        else max(0, off_notification_repeat_seconds)
+    )
+    return grace_seconds, count_setting, repeat_seconds
+
+
+def _log_no_sensors_once(state: PadWatchState) -> None:
+    if state.no_sensors_logged:
+        return
+    _watch_log("no temperature sensors readable; overheating alerts unavailable.")
+    state.no_sensors_logged = True
+
+
+def _initial_repeat_due(state: PadWatchState, now: float, repeat_seconds: int) -> bool:
+    # The first send of an episode is due as soon as the grace delay has
+    # passed (checked by the caller); repeats are due on the schedule.
+    if state.initial_count == 0:
+        return True
+    return (
+        state.last_initial_at is None
+        or now - state.last_initial_at >= repeat_seconds
+    )
+
+
+def _send_initial_off_notification(
     state: PadWatchState,
     *,
     now: float,
-    off: bool,
     readings: Sequence[ThermalReading],
-    notifier: Notifier = send_notification,
-) -> PadWatchState:
-    if not off:
-        state.reset()
-        return state
+    notifier: Notifier,
+) -> None:
+    snapshot = format_temperature_snapshot(readings)
+    body = "Turn on the Razer cooling pad."
+    if snapshot:
+        body = f"{body} {snapshot}"
+    else:
+        body = f"{body} No temperature sensors are readable."
+    # Fresh notification per repeat (no replace_id): a repeat must
+    # pop up again even if the previous copy was already seen or
+    # dismissed. Overheat alerts below still replace the latest id.
+    notification_id = notifier(
+        "Cooling pad is off",
+        body,
+        "normal",
+        INITIAL_NOTIFICATION_EXPIRE_MS,
+        None,
+    )
+    if notification_id is not None:
+        state.initial_notified = True
+        state.initial_count += 1
+        state.last_initial_at = now
+        state.notification_id = notification_id
+        if not readings:
+            _log_no_sensors_once(state)
+    # On failure neither count nor schedule advance: the next tick
+    # retries (e.g. until the desktop notification service is up).
 
-    if state.off_since is None:
-        state.off_since = now
-        return state
 
-    if not state.initial_notified:
-        if now - state.off_since < OFF_GRACE_SECONDS:
-            return state
-
-        snapshot = format_temperature_snapshot(readings)
-        body = "Turn on the Razer cooling pad."
-        if snapshot:
-            body = f"{body} {snapshot}"
-        else:
-            body = f"{body} No temperature sensors are readable."
-        notification_id = notifier(
-            "Cooling pad is off",
-            body,
-            "normal",
-            INITIAL_NOTIFICATION_EXPIRE_MS,
-            state.notification_id,
-        )
-        if notification_id is not None:
-            state.initial_notified = True
-            state.notification_id = notification_id
-            if not readings and not state.no_sensors_logged:
-                _watch_log("no temperature sensors readable; overheating alerts unavailable.")
-                state.no_sensors_logged = True
-        return state
-
+def _maybe_send_overheat_notification(
+    state: PadWatchState,
+    *,
+    now: float,
+    readings: Sequence[ThermalReading],
+    notifier: Notifier,
+) -> None:
     if not readings:
-        if not state.no_sensors_logged:
-            _watch_log("no temperature sensors readable; overheating alerts unavailable.")
-            state.no_sensors_logged = True
-        return state
+        _log_no_sensors_once(state)
+        return
 
     offenders = [reading for reading in readings if reading_exceeds_threshold(reading)]
     if not offenders:
-        return state
+        return
 
     if (
         state.last_overheat_at is not None
         and now - state.last_overheat_at < OVERHEAT_REPEAT_SECONDS
     ):
-        return state
+        return
 
     notification_id = notifier(
         "Cooling pad off — overheating",
@@ -1164,11 +1371,58 @@ def evaluate_pad_watch(
     if notification_id is not None:
         state.notification_id = notification_id
         state.last_overheat_at = now
+
+
+def evaluate_pad_watch(
+    state: PadWatchState,
+    *,
+    now: float,
+    off: bool,
+    readings: Sequence[ThermalReading],
+    notifier: Notifier = send_notification,
+    off_grace_seconds: int | None = None,
+    off_notification_count: int | None = None,
+    off_notification_repeat_seconds: int | None = None,
+) -> PadWatchState:
+    # Explicit settings (resolved from config file + environment by the
+    # watch tick) win; otherwise fall back to the import-time constants.
+    grace_seconds, count_setting, repeat_seconds = _resolve_off_notification_timing(
+        off_grace_seconds, off_notification_count, off_notification_repeat_seconds
+    )
+    if not off:
+        state.reset()
+        return state
+
+    if state.off_since is None:
+        state.off_since = now
+        return state
+
+    if state.initial_count < max(1, count_setting):
+        if state.initial_count == 0:
+            # Delay before the first send of an episode: after login this
+            # lets the desktop settle and gives time to power the pad on.
+            if now - state.off_since < grace_seconds:
+                return state
+        if _initial_repeat_due(state, now, repeat_seconds):
+            _send_initial_off_notification(
+                state, now=now, readings=readings, notifier=notifier
+            )
+            return state
+        # Repeat not due yet: fall through so overheating alerts are not
+        # delayed until the repeat schedule is exhausted.
+
+    _maybe_send_overheat_notification(
+        state, now=now, readings=readings, notifier=notifier
+    )
     return state
 
 
-def _write_watch_color(red: int, green: int, blue: int) -> None:
-    result = write_static_color(red, green, blue)
+def _write_watch_color(red: int, green: int, blue: int, breathing: bool = False) -> None:
+    result = (
+        write_breathing_color(red, green, blue)
+        if breathing
+        else write_static_color(red, green, blue)
+    )
     if result.get("ok") is not True:
         raise RazerProtocolError(str(result.get("error") or "LED update failed."))
 
@@ -1178,33 +1432,103 @@ def apply_watch_color(
     info: dict[str, object],
     *,
     off: bool,
-    color_writer: Callable[[int, int, int], object] = _write_watch_color,
+    color_writer: Callable[..., object] = _write_watch_color,
     manual_color: tuple[int, int, int] | None = None,
 ) -> None:
     if info.get("present") is not True:
-        state.applied_color = None
+        state.invalidate_applied_color()
         return
 
     # A replug/reconnect makes the keepalive rewrite the state-file color;
     # force a rewrite of the watcher color for the new device identity.
     identity = get_keepalive_device_identity(info)
     if identity is not None and state.last_device_identity not in (None, identity):
-        state.applied_color = None
+        state.invalidate_applied_color()
     if identity is not None:
         state.last_device_identity = identity
 
     # A manual set-static-color override sticks until cleared on
-    # daemon/profile start; otherwise mirror the fan state color.
-    desired = manual_color if manual_color is not None else (PAD_OFF_RGB if off else PAD_ON_RGB)
-    if state.applied_color == desired:
+    # daemon/profile start and is always driven static; otherwise mirror
+    # the fan state: breathing red while off, static green while running.
+    if manual_color is not None:
+        desired = manual_color
+    elif off:
+        desired = PAD_OFF_RGB
+    else:
+        desired = PAD_ON_RGB
+    desired_effect = (
+        WATCH_EFFECT_BREATHING
+        if manual_color is None and off
+        else WATCH_EFFECT_STATIC
+    )
+    if state.applied_color == desired and state.applied_effect == desired_effect:
         return
 
     try:
-        color_writer(*desired)
+        color_writer(*desired, breathing=desired_effect == WATCH_EFFECT_BREATHING)
     except (OSError, RazerProtocolError, ValueError) as exc:
         _watch_log(f"LED color update failed: {exc}")
         return
     state.applied_color = desired
+    state.applied_effect = desired_effect
+
+
+def _tick_throttled(state: PadWatchState, current: float) -> bool:
+    return (
+        state.last_check_at is not None
+        and current - state.last_check_at < WATCH_POLL_SECONDS
+    )
+
+
+def _desired_watch_fan_percent(
+    state: PadWatchState,
+    present: bool,
+    manual_percent: int | None,
+    readings: Sequence[ThermalReading],
+    now: float,
+) -> int:
+    # A manual set-fan-percent records manualPercent in the state file;
+    # while present it is the desired percent (thermal boost still acts
+    # as a BOOST_FAN_PERCENT floor under sustained heat). Out-of-band
+    # percent-only writes without manualPercent are normalized back to
+    # the default/boost percent.
+    if not present:
+        # Reconnect starts from the default profile with fresh sustained
+        # windows, matching daemon start after boot/login.
+        state.reset_fan_boost()
+        if manual_percent is None:
+            return DEFAULT_FAN_PERCENT
+        return manual_percent
+
+    boosted_percent = evaluate_fan_boost(state, now=now, readings=readings)
+    if manual_percent is None:
+        return boosted_percent
+    if state.boosted:
+        return max(manual_percent, BOOST_FAN_PERCENT)
+    return manual_percent
+
+
+def _sync_watch_fan_percent(
+    state: PadWatchState,
+    desired_percent: int,
+    file_state: dict[str, object] | None,
+    percent_writer: Callable[[int], object],
+) -> None:
+    # Compare against the keepalive state file (the percent the loop actually
+    # applies), not just internal tracking, so out-of-band changes are
+    # normalized back to the desired percent on this poll.
+    file_percent = desired_percent
+    if isinstance(file_state, dict):
+        file_percent = clamp_percent(file_state.get("percent", desired_percent))
+    if desired_percent != file_percent:
+        try:
+            percent_writer(desired_percent)
+        except OSError as exc:
+            _watch_log(f"fan percent update failed: {exc}")
+        else:
+            state.fan_percent = desired_percent
+    else:
+        state.fan_percent = desired_percent
 
 
 def run_pad_watch_tick(
@@ -1215,15 +1539,13 @@ def run_pad_watch_tick(
     fan_status_reader: Callable[[dict[str, object]], dict[str, object]] = read_actual_fan_status,
     readings_reader: Callable[[], list[ThermalReading]] = read_temperatures,
     notifier: Notifier = send_notification,
-    color_writer: Callable[[int, int, int], object] = _write_watch_color,
+    color_writer: Callable[..., object] = _write_watch_color,
     percent_writer: Callable[[int], object] = _write_keepalive_percent,
     state_reader: Callable[[], dict[str, object] | None] = read_keepalive_state,
+    off_notification_settings_reader: Callable[[], dict[str, int]] = resolve_off_notification_settings,
 ) -> PadWatchState:
     current = time.monotonic() if now is None else now
-    if (
-        state.last_check_at is not None
-        and current - state.last_check_at < WATCH_POLL_SECONDS
-    ):
+    if _tick_throttled(state, current):
         return state
     state.last_check_at = current
 
@@ -1244,51 +1566,24 @@ def run_pad_watch_tick(
     # snapshot even while the pad is unplugged, and for boost while present.
     readings = readings_reader()
 
-    # A manual set-fan-percent records manualPercent in the state file;
-    # while present it is the desired percent (thermal boost still acts
-    # as a BOOST_FAN_PERCENT floor under sustained heat). Out-of-band
-    # percent-only writes without manualPercent are normalized back below.
     manual_percent = read_manual_percent(file_state)
-    if present:
-        boosted_percent = evaluate_fan_boost(state, now=current, readings=readings)
-        if manual_percent is None:
-            desired_percent = boosted_percent
-        elif state.boosted:
-            desired_percent = max(manual_percent, BOOST_FAN_PERCENT)
-        else:
-            desired_percent = manual_percent
-    else:
-        # Reconnect starts from the default profile with fresh sustained
-        # windows, matching daemon start after boot/login.
-        state.reset_fan_boost()
-        desired_percent = (
-            DEFAULT_FAN_PERCENT if manual_percent is None else manual_percent
-        )
-
-    # Compare against the keepalive state file (the percent the loop actually
-    # applies), not just internal tracking, so out-of-band changes are
-    # normalized back to the desired percent on this poll.
-    file_percent = (
-        clamp_percent(file_state.get("percent", desired_percent))
-        if isinstance(file_state, dict)
-        else desired_percent
+    desired_percent = _desired_watch_fan_percent(
+        state, present, manual_percent, readings, current
     )
-    if desired_percent != file_percent:
-        try:
-            percent_writer(desired_percent)
-        except OSError as exc:
-            _watch_log(f"fan percent update failed: {exc}")
-        else:
-            state.fan_percent = desired_percent
-    else:
-        state.fan_percent = desired_percent
+    _sync_watch_fan_percent(state, desired_percent, file_state, percent_writer)
 
     # A deliberate manual 0% means the fan is stopped on purpose: keep
     # the red "off" LED color above, but don't raise off/overheating
     # notifications for it. Boost can still override it under heat.
+    # Off-notification settings are re-read per tick (config file written
+    # by the GUI + environment overrides), so GUI changes apply live.
+    settings = off_notification_settings_reader()
     return evaluate_pad_watch(
         state, now=current, off=off and manual_percent != 0,
         readings=readings, notifier=notifier,
+        off_grace_seconds=settings.get("delaySeconds"),
+        off_notification_count=settings.get("count"),
+        off_notification_repeat_seconds=settings.get("repeatSeconds"),
     )
 
 
@@ -1316,6 +1611,7 @@ def read_thermal_status(info: dict[str, object] | None = None) -> dict[str, obje
             "gpu": GPU_TEMP_THRESHOLD_C,
             "ssd": SSD_TEMP_THRESHOLD_C,
         },
+        "offNotification": resolve_off_notification_settings(),
     }
 
 
@@ -1540,6 +1836,39 @@ def ensure_fan_keepalive_running(
     }
 
 
+def _debounce_absent_device_identity(
+    device_info: dict[str, object],
+    previous_identity: str | None,
+    last_device_identity: str | None,
+    absent_streak: int,
+) -> tuple[str | None, int]:
+    """Keep the previous identity through brief enumeration misses.
+
+    Enumeration can miss the pad for an iteration during a hidraw
+    rebind, and resetting the identity then makes the next iteration
+    rewrite the state-file color (red flash) before the watcher
+    restores the state color. Only a sustained absence counts as a
+    disconnect/reconnect.
+    """
+    if device_info.get("present") is True:
+        return last_device_identity, 0
+    absent_streak += 1
+    if absent_streak < 3 and previous_identity is not None:
+        return previous_identity, absent_streak
+    return last_device_identity, absent_streak
+
+
+def _run_watch_tick_safely(watch_state: PadWatchState, device_info: dict[str, object]) -> None:
+    # The watcher must never kill the daemon: a transient hidraw
+    # rebind (each fan-curve write recreates the node) can fail a
+    # read/write mid-tick, and a crashed daemon re-applies the red
+    # off-profile on every systemd restart (red/green blinking).
+    try:
+        run_pad_watch_tick(watch_state, device_info)
+    except (OSError, RazerProtocolError, ValueError) as exc:
+        _watch_log(f"watch tick failed, will retry next poll: {exc}")
+
+
 def run_fan_keepalive() -> int:
     global _fan_keepalive_running
     _fan_keepalive_running = True
@@ -1569,40 +1898,24 @@ def run_fan_keepalive() -> int:
                     state,
                     last_device_identity,
                 )
-            except (OSError, RuntimeError, RazerProtocolError, ValueError) as exc:
+            except (OSError, RuntimeError, ValueError) as exc:
                 _watch_log(f"keepalive iteration failed, will retry: {exc}")
                 time.sleep(FAN_KEEPALIVE_INTERVAL_MS / 1000.0)
                 continue
             if not should_continue:
                 break
 
-            # Debounce absent-device identity resets: enumeration can
-            # miss the pad for an iteration during a hidraw rebind, and
-            # resetting the identity then makes the next iteration
-            # rewrite the state-file color (red flash) before the
-            # watcher restores the state color. Only a sustained
-            # absence counts as a disconnect/reconnect.
-            if device_info.get("present") is not True:
-                absent_streak += 1
-                if absent_streak < 3 and previous_identity is not None:
-                    last_device_identity = previous_identity
-            else:
-                absent_streak = 0
+            last_device_identity, absent_streak = _debounce_absent_device_identity(
+                device_info, previous_identity, last_device_identity, absent_streak
+            )
 
             if color_written:
                 # The keepalive just overwrote the LED color; make the
                 # watcher re-assert the on/off color on this tick instead
                 # of trusting its applied-color cache.
-                watch_state.applied_color = None
+                watch_state.invalidate_applied_color()
 
-            # The watcher must never kill the daemon: a transient hidraw
-            # rebind (each fan-curve write recreates the node) can fail a
-            # read/write mid-tick, and a crashed daemon re-applies the red
-            # off-profile on every systemd restart (red/green blinking).
-            try:
-                run_pad_watch_tick(watch_state, device_info)
-            except (OSError, RazerProtocolError, ValueError) as exc:
-                _watch_log(f"watch tick failed, will retry next poll: {exc}")
+            _run_watch_tick_safely(watch_state, device_info)
 
             time.sleep(FAN_KEEPALIVE_INTERVAL_MS / 1000.0)
     finally:
@@ -2061,28 +2374,48 @@ def build_lights_off_packet() -> bytearray:
     )
 
 
-def build_static_color_packet(red: int, green: int, blue: int) -> bytearray:
-    normalized_red = clamp_byte(red)
-    normalized_green = clamp_byte(green)
-    normalized_blue = clamp_byte(blue)
+def _build_color_effect_packet(
+    effect_id: int, colour_count_arg: int, red: int, green: int, blue: int
+) -> bytearray:
+    """Extended-matrix single-color effect packet (class 0x0F, cmd 0x02).
+
+    Argument layout: varstore, led id, effect id, colour-count arg, 0x00,
+    colour count (1), RGB. Static uses effect 0x01 with the count arg 0x00;
+    breathing uses effect 0x02 with the count arg 0x01 (OpenRazer
+    ``razer_chroma_extended_matrix_effect_breathing_single``).
+    """
     return build_report(
         0x0F,
         0x02,
         [
             EXTENDED_MATRIX_VARIABLE_STORAGE,
             EXTENDED_MATRIX_LED_ID,
-            0x01,
+            effect_id,
+            colour_count_arg,
             0x00,
-            0x00,
             0x01,
-            normalized_red,
-            normalized_green,
-            normalized_blue,
+            clamp_byte(red),
+            clamp_byte(green),
+            clamp_byte(blue),
         ],
     )
 
 
-def write_static_color(red: int, green: int, blue: int) -> dict[str, object]:
+def build_static_color_packet(red: int, green: int, blue: int) -> bytearray:
+    return _build_color_effect_packet(
+        EXTENDED_MATRIX_EFFECT_STATIC, 0x00, red, green, blue
+    )
+
+
+def build_breathing_color_packet(red: int, green: int, blue: int) -> bytearray:
+    return _build_color_effect_packet(
+        EXTENDED_MATRIX_EFFECT_BREATHING, 0x01, red, green, blue
+    )
+
+
+def _write_color_effect(
+    red: int, green: int, blue: int, packet: bytearray
+) -> dict[str, object]:
     info = find_cooling_pad_device()
     if not info.get("present"):
         return {
@@ -2107,11 +2440,7 @@ def write_static_color(red: int, green: int, blue: int) -> dict[str, object]:
         normalized_blue = clamp_byte(blue)
         ensure_driver_mode(fd)
         send_razer_report(fd, build_set_brightness_packet(MAX_BRIGHTNESS))
-        send_razer_report(fd, build_static_color_packet(
-            normalized_red,
-            normalized_green,
-            normalized_blue,
-        ))
+        send_razer_report(fd, packet)
         return {
             **info,
             "ok": True,
@@ -2131,6 +2460,21 @@ def write_static_color(red: int, green: int, blue: int) -> dict[str, object]:
         }
     finally:
         os.close(fd)
+
+
+def write_static_color(red: int, green: int, blue: int) -> dict[str, object]:
+    return _write_color_effect(
+        red, green, blue, build_static_color_packet(red, green, blue)
+    )
+
+
+def write_breathing_color(red: int, green: int, blue: int) -> dict[str, object]:
+    result = _write_color_effect(
+        red, green, blue, build_breathing_color_packet(red, green, blue)
+    )
+    if result.get("ok") is True:
+        result["effect"] = WATCH_EFFECT_BREATHING
+    return result
 
 
 def write_brightness(percent: float) -> dict[str, object]:

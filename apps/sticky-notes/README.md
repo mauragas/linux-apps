@@ -153,7 +153,7 @@ empty item ends the list — like the plain `-` lists. Hand-typed or pasted
 
 ### Ordered lists
 
-The rightmost (ordered-list) button in the formatting toolbar turns lines
+The ordered-list button in the formatting toolbar turns lines
 into a numbered list (`1. …`, `2. …`, …): with text selected it converts the
 selected lines, with no selection the whole note. Numbering runs from 1
 across the converted lines (blank lines are kept as-is), and existing
@@ -162,6 +162,12 @@ button again when every target line is already numbered removes the
 numbers. Pressing Enter at the end of a numbered item continues with the
 next number on the new line, and Enter on an empty numbered item ends the
 list — the same auto-continue plain `1.` lists have always had.
+
+By default the note toolbar shows Checkbox List and Ordered List first,
+followed by Bold, Italic, Underline, and Strikethrough. Preferences →
+Note Toolbar lets you reorder these buttons with the up/down arrows, hide
+individual ones with their switches (hiding all of them collapses the
+toolbar), and reset to the default order.
 
 ### Snapping & alignment guides
 

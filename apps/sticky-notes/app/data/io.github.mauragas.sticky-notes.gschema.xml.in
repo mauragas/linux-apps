@@ -80,6 +80,12 @@
 			<summary>Note font</summary>
 			<description>Pango font description (e.g. &quot;Sans Bold 12&quot;) applied to note text. Empty means use the system default font</description>
 		</key>
+		<!-- Default must stay in sync with DEFAULT_TOOLBAR_LAYOUT in app/src/util.ts -->
+		<key name="toolbar-buttons" type="s">
+			<default>'checkbox-list,ordered-list,bold,italic,underline,strikethrough'</default>
+			<summary>Note toolbar button layout</summary>
+			<description>Comma-separated ids of the buttons at the bottom of a note window, in bar order: bold, italic, underline, strikethrough, checkbox-list, ordered-list. An id prefixed with &quot;!&quot; is hidden. Configurable in Preferences &gt; Note Toolbar</description>
+		</key>
 		<key name="snap-to-notes" type="b">
 			<default>true</default>
 			<summary>Snap notes together when dragging</summary>
